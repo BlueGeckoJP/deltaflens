@@ -50,9 +50,9 @@ pub use settings::{IMAGE_CACHE_MIBS, Settings, THUMBNAIL_SIZES, ThemeChoice, Ver
 pub use tab::{Tab, TabContent};
 pub use tiles::{TileRect, cut_tiles, overview_size, tile_rects, visible_tiles};
 pub use video::{
-    SEEK_STEP, SeekDirection, VideoEvent, VideoFrame, VideoPlayer, VideoStart, VideoState,
-    format_position, is_supported_media, is_supported_video, position_at, position_fraction,
-    relative_seek,
+    DEFAULT_VOLUME, SEEK_STEP, SeekDirection, VOLUME_STEP, VideoEvent, VideoFrame, VideoPlayer,
+    VideoStart, VideoState, format_position, is_supported_media, is_supported_video, position_at,
+    position_fraction, relative_seek, volume_at,
 };
 pub use view::{Point, Rect, Size, ViewTransform};
 pub use workspace::{TabGroup, Workspace};

@@ -364,10 +364,11 @@ std::fs::write("anim-blend.jxl", encode(4, 2, (1000, 1), 0, &[first, half(GREEN,
 
 Made with FFmpeg 9. `rgb-16x8.webm` is VP8, 16 x 8 at 10 frames per second,
 red, green and blue for a second each, with a keyframe only at the start and
-a silent Opus track. `rotate-90-16x8.mp4` is H.264, red on the left and blue
-on the right, to be shown turned 90° clockwise. `wide-8200x8.webm` is wider
-than a texture. `truncated.webm` is cut short, and `audio-only.webm` has no
-video:
+a silent Opus track. `av-16x8.webm` is VP8 and Opus, two seconds of gray
+with a 440 Hz tone at half the full scale. `rotate-90-16x8.mp4` is H.264, red
+on the left and blue on the right, to be shown turned 90° clockwise, without
+audio. `wide-8200x8.webm` is wider than a texture. `truncated.webm` is cut
+short, and `audio-only.webm` has no video:
 
 ```sh
 ffmpeg -f lavfi -i "color=red:s=16x8:r=10:d=1,format=yuv420p" \
@@ -377,6 +378,10 @@ ffmpeg -f lavfi -i "color=red:s=16x8:r=10:d=1,format=yuv420p" \
     -filter_complex "[0][1][2]concat=n=3:v=1:a=0[v]" -map "[v]" -map 3:a -t 3 \
     -c:v libvpx -b:v 20k -g 30 -auto-alt-ref 0 -c:a libopus -b:a 6k -fflags +bitexact \
     rgb-16x8.webm
+ffmpeg -f lavfi -i "color=gray:s=16x8:r=10:d=2,format=yuv420p" \
+    -f lavfi -i "aevalsrc=0.5*sin(2*PI*440*t):s=48000:c=mono:d=2" -t 2 \
+    -c:v libvpx -b:v 10k -g 20 -auto-alt-ref 0 -c:a libopus -b:a 12k -fflags +bitexact \
+    av-16x8.webm
 ffmpeg -f lavfi -i "color=red:s=8x8:r=10:d=1[l];color=blue:s=8x8:r=10:d=1[r];[l][r]hstack,format=yuv420p" \
     -c:v libx264 -preset veryslow -crf 20 -g 10 -fflags +bitexact -an plain.mp4
 # The display matrix turns it 90° clockwise, which FFmpeg writes as -90.
