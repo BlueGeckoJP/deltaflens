@@ -222,7 +222,7 @@ mod tests {
         let mut sequencer = Sequencer::new(&VideoStart {
             position: secs(30),
             speed: 2.0,
-            playing: true,
+            ..VideoStart::default()
         });
         assert_eq!(
             sequencer.prerolled(),

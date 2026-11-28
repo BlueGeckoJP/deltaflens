@@ -51,6 +51,14 @@ impl VideoPlayer {
         match self.never {}
     }
 
+    pub fn set_volume(&self, _volume: f64) {
+        match self.never {}
+    }
+
+    pub fn set_muted(&self, _muted: bool) {
+        match self.never {}
+    }
+
     pub fn step_frame(&self) {
         match self.never {}
     }

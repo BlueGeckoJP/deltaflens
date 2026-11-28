@@ -28,6 +28,12 @@ const VIDEO_EXTENSIONS: [&str; 7] = ["mp4", "m4v", "webm", "mkv", "mov", "avi", 
 /// How far [`relative_seek`] moves.
 pub const SEEK_STEP: Duration = Duration::from_secs(5);
 
+/// The volume a video starts at: as loud as the file is.
+pub const DEFAULT_VOLUME: f64 = 1.0;
+
+/// How much a key or a wheel notch turns the volume up or down.
+pub const VOLUME_STEP: f64 = 0.05;
+
 const HOUR: Duration = Duration::from_hours(1);
 
 /// Returns whether the extension of `path` (case-insensitive) belongs to a
@@ -108,6 +114,24 @@ pub fn position_at(x: f32, start: f32, length: f32, duration: Duration) -> Durat
     duration.mul_f64(f64::from(fraction.clamp(0.0, 1.0)))
 }
 
+/// The volume under `x` on a volume slider that starts at `start` and is
+/// `length` long, from 0 at the start to 1 at the end. Before and after the
+/// slider are 0 and 1.
+#[must_use]
+pub fn volume_at(x: f32, start: f32, length: f32) -> f64 {
+    let fraction = (x - start) / length;
+    if length.is_nan() || length <= 0.0 || fraction.is_nan() {
+        return 0.0;
+    }
+    f64::from(fraction.clamp(0.0, 1.0))
+}
+
+/// `volume` rounded to a millionth, so that steps of [`VOLUME_STEP`] add up
+/// to the volume they make, such as 0.95 rather than `0.9500000000000001`.
+fn round_volume(volume: f64) -> f64 {
+    (volume * 1e6).round() / 1e6
+}
+
 /// Which way [`relative_seek`] moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeekDirection {
@@ -138,15 +162,21 @@ pub struct VideoStart {
     pub speed: f32,
     /// Whether it plays once the first frame is shown, or stays paused.
     pub playing: bool,
+    /// From 0 to 1, as [`VideoState::volume`].
+    pub volume: f64,
+    pub muted: bool,
 }
 
 impl Default for VideoStart {
-    /// Plays from the start at the speed the file records.
+    /// Plays from the start at the speed the file records, as loud as the
+    /// file is.
     fn default() -> Self {
         Self {
             position: Duration::ZERO,
             speed: DEFAULT_PLAYBACK_SPEED,
             playing: true,
+            volume: DEFAULT_VOLUME,
+            muted: false,
         }
     }
 }
@@ -168,14 +198,18 @@ pub enum VideoEvent {
     Frame(VideoFrame),
     /// How long the video is, once it is known or when it changes.
     Duration(Duration),
+    /// Whether its audio is played, once the streams to play are chosen or
+    /// when they change. A video without audio, or whose audio cannot be
+    /// decoded, has none.
+    HasAudio(bool),
     /// It played to the end, and stays on the last frame.
     EndOfStream,
     /// It cannot be played on, for the reason given.
     Error(String),
 }
 
-/// Whether a video plays, how fast, and whether it starts again at the end.
-/// It knows nothing of the position, which the pipeline keeps.
+/// Whether a video plays, how fast and how loud, and whether it starts again
+/// at the end. It knows nothing of the position, which the pipeline keeps.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoState {
     status: PlaybackStatus,
@@ -184,6 +218,9 @@ pub struct VideoState {
     looping: bool,
     /// Within [`PLAYBACK_SPEED_RANGE`].
     speed: f32,
+    /// From 0 to 1, kept while muted.
+    volume: f64,
+    muted: bool,
 }
 
 impl Default for VideoState {
@@ -193,7 +230,7 @@ impl Default for VideoState {
 }
 
 impl VideoState {
-    /// Plays at the speed the file records, once.
+    /// Plays at the speed the file records, once, as loud as the file is.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -201,6 +238,8 @@ impl VideoState {
             resume_after_scrub: None,
             looping: false,
             speed: DEFAULT_PLAYBACK_SPEED,
+            volume: DEFAULT_VOLUME,
+            muted: false,
         }
     }
 
@@ -361,6 +400,54 @@ impl VideoState {
     #[must_use]
     pub fn can_increase_speed(&self) -> bool {
         faster_preset(self.speed).is_some()
+    }
+
+    /// How loud the video plays, from 0 for silent to 1 for as loud as the
+    /// file is, on the scale of the volume slider. It is kept while muted.
+    #[must_use]
+    pub fn volume(&self) -> f64 {
+        self.volume
+    }
+
+    #[must_use]
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    /// How loud the video sounds: its volume, or 0 while muted.
+    #[must_use]
+    pub fn effective_volume(&self) -> f64 {
+        if self.muted { 0.0 } else { self.volume }
+    }
+
+    /// Plays at `volume`, within 0 to 1. A volume above 0 unmutes, and one
+    /// that is not a number is ignored.
+    pub fn set_volume(&mut self, volume: f64) {
+        if volume.is_nan() {
+            return;
+        }
+        self.volume = volume.clamp(0.0, 1.0);
+        if self.volume > 0.0 {
+            self.muted = false;
+        }
+    }
+
+    /// Turns the volume up or down by `delta`, within 0 to 1. Turning it up
+    /// unmutes; turning it down while muted only changes the volume that
+    /// unmuting goes back to.
+    pub fn adjust_volume(&mut self, delta: f64) {
+        if delta.is_nan() {
+            return;
+        }
+        self.volume = round_volume((self.volume + delta).clamp(0.0, 1.0));
+        if delta > 0.0 {
+            self.muted = false;
+        }
+    }
+
+    /// Mutes, or unmutes back to the volume before.
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
     }
 }
 
@@ -771,6 +858,177 @@ mod tests {
         assert_eq!(start.position, Duration::ZERO);
         assert!(start.playing);
         assert!((start.speed - 1.0).abs() < f32::EPSILON);
+        assert!((start.volume - 1.0).abs() < f64::EPSILON);
+        assert!(!start.muted);
+    }
+
+    #[track_caller]
+    fn assert_volume(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "{actual} is not {expected}"
+        );
+    }
+
+    #[test]
+    fn starts_as_loud_as_the_file_and_unmuted() {
+        let state = VideoState::new();
+        assert_volume(state.volume(), 1.0);
+        assert_volume(state.effective_volume(), 1.0);
+        assert!(!state.is_muted());
+    }
+
+    #[test]
+    fn volume_is_set_within_the_range() {
+        let mut state = VideoState::new();
+        state.set_volume(0.3);
+        assert_volume(state.volume(), 0.3);
+        state.set_volume(1.5);
+        assert_volume(state.volume(), 1.0);
+        state.set_volume(-0.5);
+        assert_volume(state.volume(), 0.0);
+        state.set_volume(f64::INFINITY);
+        assert_volume(state.volume(), 1.0);
+        state.set_volume(f64::NAN);
+        assert_volume(state.volume(), 1.0);
+    }
+
+    #[test]
+    fn setting_a_volume_above_zero_unmutes() {
+        let mut state = VideoState::new();
+        state.toggle_mute();
+        state.set_volume(0.0);
+        assert!(state.is_muted());
+        assert_volume(state.effective_volume(), 0.0);
+        state.set_volume(f64::NAN);
+        assert!(state.is_muted());
+        state.set_volume(0.4);
+        assert!(!state.is_muted());
+        assert_volume(state.effective_volume(), 0.4);
+    }
+
+    #[test]
+    fn volume_steps_add_up_exactly() {
+        let mut state = VideoState::new();
+        state.set_volume(0.0);
+        for step in 1..=20 {
+            state.adjust_volume(VOLUME_STEP);
+            assert_eq!(state.volume(), f64::from(step) / 20.0);
+        }
+        assert_eq!(state.volume(), 1.0);
+        state.adjust_volume(-VOLUME_STEP);
+        assert_eq!(state.volume(), 0.95);
+        for step in (0..19).rev() {
+            state.adjust_volume(-VOLUME_STEP);
+            assert_eq!(state.volume(), f64::from(step) / 20.0);
+        }
+        assert_eq!(state.volume(), 0.0);
+    }
+
+    #[test]
+    fn volume_steps_stop_at_the_ends() {
+        let mut state = VideoState::new();
+        state.adjust_volume(VOLUME_STEP);
+        assert_volume(state.volume(), 1.0);
+        state.set_volume(0.03);
+        state.adjust_volume(-VOLUME_STEP);
+        assert_volume(state.volume(), 0.0);
+        state.adjust_volume(-VOLUME_STEP);
+        assert_volume(state.volume(), 0.0);
+        state.adjust_volume(f64::NAN);
+        assert_volume(state.volume(), 0.0);
+    }
+
+    #[test]
+    fn steps_go_on_from_a_volume_set_by_the_slider() {
+        let mut state = VideoState::new();
+        state.set_volume(0.42);
+        state.adjust_volume(VOLUME_STEP);
+        assert_volume(state.volume(), 0.47);
+        state.adjust_volume(-2.0 * VOLUME_STEP);
+        assert_volume(state.volume(), 0.37);
+    }
+
+    #[test]
+    fn turning_up_unmutes_and_turning_down_stays_muted() {
+        let mut state = VideoState::new();
+        state.set_volume(0.5);
+        state.toggle_mute();
+        state.adjust_volume(-VOLUME_STEP);
+        assert!(state.is_muted());
+        assert_volume(state.volume(), 0.45);
+        assert_volume(state.effective_volume(), 0.0);
+        state.adjust_volume(VOLUME_STEP);
+        assert!(!state.is_muted());
+        assert_volume(state.volume(), 0.5);
+
+        // Even at full volume.
+        state.set_volume(1.0);
+        state.toggle_mute();
+        state.adjust_volume(VOLUME_STEP);
+        assert!(!state.is_muted());
+        assert_volume(state.effective_volume(), 1.0);
+    }
+
+    #[test]
+    fn unmuting_goes_back_to_the_volume_before() {
+        let mut state = VideoState::new();
+        state.set_volume(0.6);
+        state.toggle_mute();
+        assert!(state.is_muted());
+        assert_volume(state.volume(), 0.6);
+        assert_volume(state.effective_volume(), 0.0);
+        state.toggle_mute();
+        assert!(!state.is_muted());
+        assert_volume(state.effective_volume(), 0.6);
+    }
+
+    #[test]
+    fn unmuting_at_zero_stays_silent() {
+        let mut state = VideoState::new();
+        state.set_volume(0.0);
+        state.toggle_mute();
+        state.toggle_mute();
+        assert!(!state.is_muted());
+        assert_volume(state.effective_volume(), 0.0);
+    }
+
+    #[test]
+    fn volume_stays_through_plays_seeks_scrubs_and_speeds() {
+        let mut state = VideoState::new();
+        state.set_volume(0.25);
+        state.toggle_mute();
+        state.toggle_play_pause();
+        state.seek();
+        state.begin_scrub();
+        state.end_scrub();
+        assert!(state.set_speed(2.0));
+        state.toggle_looping();
+        state.reach_end();
+        assert_volume(state.volume(), 0.25);
+        assert!(state.is_muted());
+    }
+
+    #[test]
+    fn volume_at_maps_the_slider_to_the_volume() {
+        assert_volume(volume_at(10.0, 10.0, 64.0), 0.0);
+        assert_volume(volume_at(42.0, 10.0, 64.0), 0.5);
+        assert_volume(volume_at(74.0, 10.0, 64.0), 1.0);
+    }
+
+    #[test]
+    fn volume_at_clamps_outside_the_slider() {
+        assert_volume(volume_at(-50.0, 0.0, 64.0), 0.0);
+        assert_volume(volume_at(500.0, 0.0, 64.0), 1.0);
+        assert_volume(volume_at(f32::NAN, 0.0, 64.0), 0.0);
+        assert_volume(volume_at(f32::INFINITY, 0.0, 64.0), 1.0);
+    }
+
+    #[test]
+    fn volume_at_without_room_is_silent() {
+        assert_volume(volume_at(50.0, 0.0, 0.0), 0.0);
+        assert_volume(volume_at(50.0, 0.0, -10.0), 0.0);
+        assert_volume(volume_at(50.0, 0.0, f32::NAN), 0.0);
     }
 
     #[cfg(not(feature = "video"))]

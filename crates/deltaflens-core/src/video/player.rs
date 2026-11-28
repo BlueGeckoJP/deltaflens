@@ -1,7 +1,8 @@
 //! Plays a video with `GStreamer`: `playbin3` decodes it, and the frames come
 //! out of an `appsink` at the end of its video sink as BGRA, turned upright
-//! and with square pixels. Audio and subtitles are not played, so no audio
-//! device is opened and the frames follow the clock of the system.
+//! and with square pixels. The audio, if any, plays on the sound server of the
+//! system, whose clock the frames then follow, and `scaletempo` keeps its
+//! pitch at other speeds. Subtitles are not shown.
 //!
 //! The frames are copied in the streaming threads of `GStreamer`, which only
 //! keep the latest for the UI and wake it. A thread of its own watches the
@@ -23,6 +24,7 @@ use std::{
 use eyre::{OptionExt as _, Result, WrapErr as _, bail, eyre};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::{AppSink, AppSinkCallbacks};
+use gstreamer_audio::{StreamVolume, StreamVolumeFormat, prelude::StreamVolumeExt as _};
 use gstreamer_video::{VideoFormat, VideoFrameExt as _, VideoFrameRef, VideoInfo};
 
 use super::{
@@ -42,8 +44,10 @@ const VIDEO_SINK: &str = "videoconvert ! videoscale \
     ! videoflip video-direction=auto \
     ! appsink name=sink sync=true qos=true max-buffers=2 drop=true";
 
-/// Video only, without audio, subtitles, or deinterlacing.
-const PLAYBIN_FLAGS: &str = "video";
+/// Video and audio, without subtitles or deinterlacing. The volume is changed
+/// by an element of `playbin3` rather than by the audio sink, which may have
+/// no volume of its own, as the `fakesink` of the tests has not.
+const PLAYBIN_FLAGS: &str = "video+audio+soft-volume";
 
 /// How long the bus is waited on before checking whether the player is gone,
 /// in case the message that tells it is lost.
@@ -61,10 +65,36 @@ fn init() -> Result<()> {
     }
 }
 
+/// `scaletempo`, which keeps the pitch of the audio at other speeds. Without
+/// it, the audio plays higher when faster and lower when slower.
+fn scaletempo() -> Option<gst::Element> {
+    match gst::ElementFactory::make("scaletempo").build() {
+        Ok(scaletempo) => Some(scaletempo),
+        Err(error) => {
+            tracing::warn!("the pitch changes with the speed: {error}");
+            None
+        }
+    }
+}
+
+/// The audio sink of the tests: a `fakesink` that keeps time as a sound card
+/// would, so that the audio plays as in the app, without a sound device and
+/// without being heard. The app leaves the audio sink to `playbin3`, which
+/// plays on the sound server of the system, or on none, with a warning, if
+/// there is none.
+#[cfg(test)]
+fn silent_audio_sink() -> Result<gst::Element> {
+    Ok(gst::ElementFactory::make("fakesink")
+        .property("sync", true)
+        .build()?)
+}
+
 /// Plays a video, telling what happens as [`VideoEvent`]s. Dropping it stops
 /// the pipeline.
 pub struct VideoPlayer {
     pipeline: Pipeline,
+    /// The volume of `playbin3`.
+    volume: StreamVolume,
     sequencer: Arc<Mutex<Sequencer>>,
     mailbox: Arc<Mailbox>,
     stopped: Arc<AtomicBool>,
@@ -106,12 +136,22 @@ impl VideoPlayer {
             .by_name("sink")
             .and_then(|sink| sink.downcast::<AppSink>().ok())
             .ok_or_eyre("the video sink has no appsink")?;
-        let playbin = gst::ElementFactory::make("playbin3")
+        let builder = gst::ElementFactory::make("playbin3")
             .property("uri", uri.as_str())
             .property("video-sink", &video_sink)
             .property_from_str("flags", PLAYBIN_FLAGS)
-            .build()?;
+            .property_if_some("audio-filter", scaletempo());
+        #[cfg(test)]
+        let builder = builder.property("audio-sink", silent_audio_sink()?);
+        let playbin = builder.build()?;
         let bus = playbin.bus().ok_or_eyre("the pipeline has no bus")?;
+        // Before it starts, so that it is never heard louder.
+        let volume = playbin
+            .clone()
+            .dynamic_cast::<StreamVolume>()
+            .map_err(|_| eyre!("the pipeline has no volume"))?;
+        volume.set_volume(StreamVolumeFormat::Cubic, start.volume);
+        volume.set_mute(start.muted);
 
         let mailbox = Arc::new(Mailbox {
             inbox: Mutex::default(),
@@ -137,6 +177,7 @@ impl VideoPlayer {
         // pipeline if starting fails.
         let mut player = Self {
             pipeline,
+            volume,
             sequencer,
             mailbox,
             stopped,
@@ -168,6 +209,7 @@ impl VideoPlayer {
             mailbox: player.mailbox.clone(),
             stopped: player.stopped.clone(),
             duration: None,
+            has_audio: None,
             missing: Vec::new(),
         };
         player.watcher = Some(
@@ -202,6 +244,16 @@ impl VideoPlayer {
     /// Plays at `speed` times the speed the file records, from where it is.
     pub fn set_speed(&self, speed: f32) {
         self.run(|sequencer| sequencer.set_rate(f64::from(speed)));
+    }
+
+    /// Plays at `volume`, from 0 for silent to 1 for as loud as the file is,
+    /// on a scale that sounds even.
+    pub fn set_volume(&self, volume: f64) {
+        self.volume.set_volume(StreamVolumeFormat::Cubic, volume);
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.volume.set_mute(muted);
     }
 
     /// Shows the next frame, while paused.
@@ -427,6 +479,8 @@ struct Watch {
     stopped: Arc<AtomicBool>,
     /// The duration told last.
     duration: Option<Duration>,
+    /// Whether audio is played, as told last.
+    has_audio: Option<bool>,
     /// What the plugins found missing said they are, to tell with an error.
     missing: Vec<String>,
 }
@@ -457,6 +511,17 @@ impl Watch {
             MessageView::DurationChanged(_) => self.update_duration(),
             MessageView::StreamCollection(collection) => {
                 self.check_video(&collection.stream_collection());
+            }
+            // Rather than the collection, which also has the streams that
+            // cannot be decoded.
+            MessageView::StreamsSelected(selected) => {
+                let has_audio = selected
+                    .streams()
+                    .any(|stream| stream.stream_type().contains(gst::StreamType::AUDIO));
+                if self.has_audio != Some(has_audio) {
+                    self.has_audio = Some(has_audio);
+                    self.mailbox.post(VideoEvent::HasAudio(has_audio));
+                }
             }
             MessageView::Eos(_) => {
                 self.mailbox.post(VideoEvent::EndOfStream);
@@ -514,15 +579,20 @@ impl Watch {
         }
     }
 
-    /// Fails if the file has no video stream, as it would then wait for a
-    /// frame for ever. The other streams are left to `playbin3`, which plays
-    /// none of them without their flags; selecting the video stream with an
-    /// event instead races with its start and can keep it from prerolling.
+    /// Fails if the file has no video stream, as no frame would ever be
+    /// shown, and keeps it paused so that its audio is not heard meanwhile.
+    /// The streams are left for `playbin3` to select, which leaves out those
+    /// without their flags or a decoder; selecting them with an event instead
+    /// races with its start and can keep it from prerolling.
     fn check_video(&self, collection: &gst::StreamCollection) {
         let has_video = collection
             .iter()
             .any(|stream| stream.stream_type().contains(gst::StreamType::VIDEO));
         if !has_video {
+            let mut sequencer = lock(&self.sequencer);
+            let command = sequencer.set_playing(false);
+            self.pipeline.run(&mut sequencer, command);
+            drop(sequencer);
             self.mailbox
                 .post(VideoEvent::Error("the file has no video".into()));
         }
@@ -552,6 +622,8 @@ mod tests {
         sync::mpsc::{self, Receiver},
         time::Instant,
     };
+
+    use gstreamer_audio::{AudioFormat, AudioInfo};
 
     use super::*;
 
@@ -899,6 +971,207 @@ mod tests {
     fn files_without_video_fail() {
         let session = Session::open("audio-only.webm", paused());
         assert_eq!(session.error(), "the file has no video");
+    }
+
+    #[test]
+    fn files_without_video_are_not_played() {
+        let session = Session::open("audio-only.webm", VideoStart::default());
+        session.error();
+        // Long enough for its half a second to play, had it been.
+        thread::sleep(Duration::from_millis(700));
+        let mut events: Vec<_> = session.taken.borrow_mut().drain(..).collect();
+        events.extend(session.player.take_events());
+        assert!(!events.contains(&VideoEvent::EndOfStream), "{events:?}");
+    }
+
+    impl Session {
+        fn has_audio(&self) -> bool {
+            self.wait_for(|event| match event {
+                VideoEvent::HasAudio(has_audio) => Some(has_audio),
+                _ => None,
+            })
+        }
+
+        /// The audio last played at or after `position`, within a few
+        /// seconds.
+        fn audio_from(&self, position: Duration) -> gst::Sample {
+            self.audio_where(|pts| pts >= position)
+        }
+
+        /// The audio last played, once `pick` takes where it is, within a
+        /// few seconds.
+        fn audio_where(&self, pick: impl Fn(Duration) -> bool) -> gst::Sample {
+            let sink = self
+                .player
+                .pipeline
+                .playbin
+                .property::<gst::Element>("audio-sink");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let sample = sink.property::<Option<gst::Sample>>("last-sample");
+                if let Some(sample) = sample
+                    && sample
+                        .buffer()
+                        .and_then(gst::BufferRef::pts)
+                        .is_some_and(|pts| pick(pts.into()))
+                {
+                    return sample;
+                }
+                assert!(Instant::now() < deadline, "no audio came");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// The loudest of the audio last played at or after `position`, from
+        /// 0 to 1.
+        fn peak_from(&self, position: Duration) -> f64 {
+            let sample = self.audio_from(position);
+            let info = AudioInfo::from_caps(sample.caps().unwrap()).unwrap();
+            assert_eq!(info.format(), AudioFormat::S16le);
+            let buffer = sample.buffer().unwrap().map_readable().unwrap();
+            buffer
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&bytes| f64::from(i16::from_le_bytes(bytes).unsigned_abs()) / 32768.0)
+                .fold(0.0, f64::max)
+        }
+
+        /// Where the audio is now.
+        fn audio_position(&self) -> Duration {
+            position_of(&self.audio_from(Duration::ZERO))
+        }
+    }
+
+    fn position_of(sample: &gst::Sample) -> Duration {
+        sample
+            .buffer()
+            .and_then(gst::BufferRef::pts)
+            .map(Duration::from)
+            .unwrap()
+    }
+
+    #[test]
+    fn audio_is_told() {
+        assert!(Session::open("av-16x8.webm", paused()).has_audio());
+        // Silent, yet a track.
+        assert!(Session::open("rgb-16x8.webm", paused()).has_audio());
+    }
+
+    #[test]
+    fn videos_without_audio_play() {
+        let session = Session::open("rotate-90-16x8.mp4", fast());
+        assert!(!session.has_audio());
+        session.end();
+    }
+
+    #[test]
+    fn pitch_is_kept_with_scaletempo() {
+        let session = Session::open("av-16x8.webm", paused());
+        let filter = session
+            .player
+            .pipeline
+            .playbin
+            .property::<Option<gst::Element>>("audio-filter")
+            .unwrap();
+        let factory = filter.factory().unwrap();
+        assert_eq!(factory.name(), "scaletempo");
+    }
+
+    #[test]
+    fn audio_and_video_play_to_the_end_fast() {
+        for speed in [8.0, 16.0] {
+            let session = Session::open(
+                "av-16x8.webm",
+                VideoStart {
+                    speed,
+                    ..VideoStart::default()
+                },
+            );
+            let started = Instant::now();
+            session.end();
+            // Two seconds at 8 or 16 times the speed.
+            assert!(started.elapsed() < secs(1.5), "{:?}", started.elapsed());
+        }
+    }
+
+    #[test]
+    fn audio_and_video_play_again_after_seeks() {
+        let session = Session::open("av-16x8.webm", fast());
+        session.frame();
+        session.player.seek(secs(1.0), true);
+        session.frame_from(secs(1.0));
+        session.end();
+        session.player.seek(Duration::ZERO, true);
+        session.frame_at_the_start();
+        session.end();
+    }
+
+    #[test]
+    fn audio_goes_on_from_the_frame_stepped_to() {
+        let session = Session::open("av-16x8.webm", paused());
+        session.prerolled();
+        for step in 1..=5 {
+            session.player.step_frame();
+            session.frame_from(secs(f64::from(step) * 0.1 - 0.05));
+        }
+        // Only the video is stepped, so the audio is still at the start.
+        let left = position_of(&session.audio_from(Duration::ZERO));
+        session.player.play();
+        let first = position_of(&session.audio_where(|position| position != left));
+        assert!(first >= secs(0.45), "{first:?}");
+        session.end();
+    }
+
+    /// The peaks of the lossy tone differ by up to a fifth from part to part,
+    /// while a volume of a half on the linear scale would be four times the
+    /// eighth expected.
+    #[track_caller]
+    fn assert_ratio(actual: f64, full: f64, expected: f64) {
+        let ratio = actual / full;
+        assert!(
+            (ratio / expected - 1.0).abs() < 0.3,
+            "{actual} is {ratio} of {full}, not {expected}"
+        );
+    }
+
+    #[test]
+    fn volume_and_mute_apply_from_the_start() {
+        let full = Session::open("av-16x8.webm", VideoStart::default()).peak_from(secs(0.3));
+        assert!(full > 0.3, "{full}");
+        let half = Session::open(
+            "av-16x8.webm",
+            VideoStart {
+                volume: 0.5,
+                ..VideoStart::default()
+            },
+        );
+        // Half on the scale that sounds even, an eighth of the amplitude.
+        assert_ratio(half.peak_from(secs(0.3)), full, 0.125);
+        let muted = Session::open(
+            "av-16x8.webm",
+            VideoStart {
+                muted: true,
+                ..VideoStart::default()
+            },
+        );
+        assert!(muted.peak_from(secs(0.3)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn volume_and_mute_apply_while_playing() {
+        let session = Session::open("av-16x8.webm", VideoStart::default());
+        let full = session.peak_from(secs(0.2));
+        // Once what was turned before has played.
+        let later = || session.audio_position() + secs(0.2);
+        session.player.set_volume(0.5);
+        assert_ratio(session.peak_from(later()), full, 0.125);
+        session.player.set_muted(true);
+        assert!(session.peak_from(later()).abs() < f64::EPSILON);
+        session.player.set_muted(false);
+        assert_ratio(session.peak_from(later()), full, 0.125);
+        session.player.set_volume(1.0);
+        assert_ratio(session.peak_from(later()), full, 1.0);
     }
 
     #[test]
