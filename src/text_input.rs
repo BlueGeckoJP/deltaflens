@@ -54,11 +54,12 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-x", Cut, Some(CONTEXT)),
         KeyBinding::new("enter", Submit, Some(CONTEXT)),
         KeyBinding::new("escape", Cancel, Some(CONTEXT)),
-        // Typed, instead of playing or pausing an animation or changing its
-        // speed.
+        // Typed, instead of playing or pausing an animation or a video,
+        // changing its speed or stepping a frame.
         KeyBinding::new("space", NoAction, Some(CONTEXT)),
         KeyBinding::new("[", NoAction, Some(CONTEXT)),
         KeyBinding::new("]", NoAction, Some(CONTEXT)),
+        KeyBinding::new(".", NoAction, Some(CONTEXT)),
     ]
 }
 

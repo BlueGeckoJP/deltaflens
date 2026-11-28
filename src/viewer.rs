@@ -5,8 +5,9 @@ use std::{
 };
 
 use deltaflens_core::{
-    DEFAULT_PLAYBACK_SPEED, Direction, PlaybackState, Rect, ViewTransform, downscaled_size,
-    format_speed, list_images, neighbor_image, parse_speed, prefetch_images, visible_tiles,
+    DEFAULT_PLAYBACK_SPEED, Direction, PlaybackState, Rect, SeekDirection, ViewTransform,
+    downscaled_size, format_position, format_speed, is_supported_video, list_images,
+    neighbor_image, parse_speed, position_at, position_fraction, prefetch_images, visible_tiles,
 };
 use gpui::{
     App, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Entity, FontFeatures,
@@ -23,6 +24,7 @@ use crate::{
     settings::SettingsStore,
     text_input::{TextInput, TextInputEvent},
     theme::{Theme, theme},
+    video_playback::{self, VideoPlayback},
     workspace_view::{NextImage, PreviousImage, ResetView, SplitDown, SplitRight, TogglePlayback},
 };
 
@@ -62,6 +64,8 @@ const DIGIT_WIDTH: f32 = 7.;
 const SPEED_INPUT_WIDTH: Pixels = px(56.);
 /// The size of the buttons that step the playback speed.
 const SPEED_BUTTON_SIZE: Pixels = px(20.);
+/// The height of the button that turns looping a video on and off.
+const LOOP_BUTTON_HEIGHT: Pixels = px(20.);
 
 /// Shows one image, fitted to the viewer or zoomed and panned by the user.
 pub struct Viewer {
@@ -116,6 +120,12 @@ pub struct Viewer {
     /// The image last found not to be an animation, so that it is not opened
     /// as one again each time it is shown.
     still: Option<ImageKey>,
+    /// The video of the current file if it is one, played while the tab is
+    /// visible.
+    video: Option<Video>,
+    /// Where the video was left when the tab was hidden, to go on from there
+    /// when it is shown again.
+    video_resume: Option<(ImageKey, video_playback::Resume)>,
     /// The bounds of the seek bar in the last frame, to tell the frame under
     /// the mouse.
     seek_bar: Option<Bounds<Pixels>>,
@@ -130,7 +140,7 @@ pub struct Viewer {
 enum Drag {
     /// Panning the image, with the last mouse position.
     Pan(gpui::Point<Pixels>),
-    /// Dragging the seek bar of an animation.
+    /// Dragging the seek bar of an animation or a video.
     Scrub,
     /// A left press on the animation controls, ignored by the viewer so it
     /// does not pan while still bubbling up to take keyboard focus back from
@@ -143,6 +153,14 @@ struct Animation {
     key: ImageKey,
     playback: Entity<Playback>,
     _subscriptions: [Subscription; 2],
+}
+
+/// A video, played by a session of its own instead of being decoded by
+/// [`Images`].
+struct Video {
+    key: ImageKey,
+    playback: Entity<VideoPlayback>,
+    _subscription: Subscription,
 }
 
 struct Folder {
@@ -219,6 +237,8 @@ impl Viewer {
             animation: None,
             resume: None,
             still: None,
+            video: None,
+            video_resume: None,
             seek_bar: None,
             speed_input,
             shown_speed: DEFAULT_PLAYBACK_SPEED,
@@ -232,9 +252,12 @@ impl Viewer {
     pub fn load(&mut self, path: PathBuf, direction: Direction, cx: &mut Context<Self>) {
         let key = ImageKey::new(path);
         if key != self.key {
-            // Ends the session of the image before, and its thread.
+            // Ends the session of the image or video before, and its threads,
+            // which starts the next video at the speed the file records.
             self.animation = None;
             self.resume = None;
+            self.video = None;
+            self.video_resume = None;
             self.clear_scrub();
         }
         self.key = key;
@@ -249,9 +272,16 @@ impl Viewer {
         }
     }
 
+    /// Whether the current file is a video, which is played rather than
+    /// decoded by [`Images`].
+    fn is_video(&self) -> bool {
+        is_supported_video(&self.key.path)
+    }
+
     /// Shows or hides the tab. A hidden viewer lets go of its image, and
     /// decodes it again when shown unless it is still in memory. An animation
-    /// stops, and goes on from the same frame when shown again.
+    /// stops, and goes on from the same frame when shown again. A video stops
+    /// its pipeline, and opens it again where it was left.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
@@ -265,14 +295,19 @@ impl Viewer {
             self.wanted_downscaled = None;
             self.downscale_task = None;
             self.suspend_animation(cx);
+            self.suspend_video(cx);
         }
         self.request(cx);
         cx.notify();
     }
 
     /// Shows the current image or why it cannot be shown, if it is known
-    /// already.
+    /// already. A video is played instead.
     fn show_decoded(&mut self, cx: &mut Context<Self>) {
+        if self.is_video() {
+            self.play_video(cx);
+            return;
+        }
         let key = self.key.clone();
         let (image, error) = self
             .images
@@ -294,10 +329,14 @@ impl Viewer {
                     .flatten()
                     .map(|(key, _)| key.clone())
                     .collect(),
-                current: [Some(self.key.clone()), self.wanted_downscaled.clone()]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
+                // A video is not decoded as an image.
+                current: [
+                    (!self.is_video()).then(|| self.key.clone()),
+                    self.wanted_downscaled.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
                 prefetch: self.folder_images().map_or_default(|images| {
                     prefetch_images(images, &self.key.path, self.direction, PREFETCH_COUNT)
                         .into_iter()
@@ -395,7 +434,7 @@ impl Viewer {
             return None;
         }
         let (key, picture) = self.image.as_ref().filter(|(key, _)| *key == self.key)?;
-        let (image_size, viewport) = self.sizes()?;
+        let (image_size, viewport) = self.sizes(cx)?;
         // The scale of logical sizes is also that of device pixels shown to
         // image pixels.
         let scale = self.transform.scale(image_size, viewport);
@@ -564,6 +603,96 @@ impl Viewer {
         }
     }
 
+    /// Plays the current video, from where it was left if the tab was
+    /// hidden. Nothing of the image shown before stays, and the view is fitted
+    /// to the video once its first frame comes.
+    fn play_video(&mut self, cx: &mut Context<Self>) {
+        if self
+            .video
+            .as_ref()
+            .is_some_and(|video| video.key == self.key)
+        {
+            return;
+        }
+        self.image = None;
+        self.downscaled = None;
+        self.wanted_downscaled = None;
+        self.downscale_task = None;
+        self.animation = None;
+        self.error = None;
+        if self.placed.as_ref() != Some(&self.key) {
+            self.transform.reset();
+            self.placed = Some(self.key.clone());
+        }
+        let resume = self
+            .video_resume
+            .take()
+            .filter(|(key, _)| *key == self.key)
+            .map(|(_, resume)| resume);
+        let key = self.key.clone();
+        let playback = cx.new(|cx| VideoPlayback::new(&key.path, resume, cx));
+        let subscription = cx.observe(&playback, |this, playback, cx| {
+            this.on_video_changed(&playback, cx);
+        });
+        self.video = Some(Video {
+            key,
+            playback: playback.clone(),
+            _subscription: subscription,
+        });
+        // It may have failed to open, or go on at another speed.
+        self.on_video_changed(&playback, cx);
+    }
+
+    fn on_video_changed(&mut self, playback: &Entity<VideoPlayback>, cx: &mut Context<Self>) {
+        let current = self
+            .video
+            .as_ref()
+            .is_some_and(|video| video.playback == *playback);
+        if !current {
+            return;
+        }
+        if let Some(error) = playback.read(cx).error().cloned() {
+            self.show_error(error, cx);
+            return;
+        }
+        // Only once it changes, as this comes at every frame and would drop
+        // what is being typed.
+        if (self.speed(cx) - self.shown_speed).abs() > f32::EPSILON {
+            self.show_speed(cx);
+        }
+        cx.notify();
+    }
+
+    /// Stops the pipeline of the video, keeping where it is to go on from
+    /// there. Dropping the session stops it and frees its texture.
+    fn suspend_video(&mut self, cx: &mut Context<Self>) {
+        self.clear_scrub();
+        if let Some(video) = self.video.take() {
+            self.video_resume = video
+                .playback
+                .read(cx)
+                .resume_point()
+                .map(|resume| (video.key, resume));
+        }
+    }
+
+    /// The session of the current video, if it is one and plays.
+    fn video_playback<'a>(&self, cx: &'a App) -> Option<&'a VideoPlayback> {
+        let video = self.video.as_ref().filter(|video| video.key == self.key)?;
+        Some(video.playback.read(cx))
+    }
+
+    /// Calls `f` with the session of the current video, if it is one.
+    fn update_video(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut VideoPlayback, &mut Context<VideoPlayback>),
+    ) {
+        if let Some(video) = self.video.as_ref().filter(|video| video.key == self.key) {
+            video.playback.update(cx, f);
+        }
+    }
+
     fn clear_scrub(&mut self) {
         if matches!(self.drag, Some(Drag::Scrub)) {
             self.drag = None;
@@ -576,38 +705,57 @@ impl Viewer {
         self.animation.as_ref()?.playback.read(cx).state()
     }
 
-    /// Plays or pauses the animation, if the image is one.
+    /// Plays or pauses the animation or the video, if the file is one.
     pub fn toggle_playback(&mut self, cx: &mut Context<Self>) {
         if let Some(animation) = &self.animation {
             animation.playback.update(cx, Playback::toggle_play_pause);
         }
+        self.update_video(cx, VideoPlayback::toggle_play_pause);
     }
 
-    /// Plays the animation, if the image is one, at the fastest preset speed
-    /// slower than its speed.
+    /// Plays the animation or the video, if the file is one, at the fastest
+    /// preset speed slower than its speed.
     pub fn decrease_speed(&mut self, cx: &mut Context<Self>) {
         if let Some(animation) = &self.animation {
             animation.playback.update(cx, Playback::decrease_speed);
         }
+        self.update_video(cx, VideoPlayback::decrease_speed);
     }
 
-    /// Plays the animation, if the image is one, at the slowest preset speed
-    /// faster than its speed.
+    /// Plays the animation or the video, if the file is one, at the slowest
+    /// preset speed faster than its speed.
     pub fn increase_speed(&mut self, cx: &mut Context<Self>) {
         if let Some(animation) = &self.animation {
             animation.playback.update(cx, Playback::increase_speed);
         }
+        self.update_video(cx, VideoPlayback::increase_speed);
     }
 
-    /// Plays the animation, if the image is one, at the speed the file
-    /// records.
+    /// Plays the animation or the video, if the file is one, at the speed the
+    /// file records.
     pub fn reset_speed(&mut self, cx: &mut Context<Self>) {
         if let Some(animation) = &self.animation {
             animation.playback.update(cx, Playback::reset_speed);
         }
+        self.update_video(cx, VideoPlayback::reset_speed);
     }
 
-    /// The playback speed of the current image: of its session, or where it
+    /// Seeks the video, if the file is one, a few seconds back or on.
+    pub fn seek_video(&mut self, direction: SeekDirection, cx: &mut Context<Self>) {
+        self.update_video(cx, |playback, cx| playback.seek_by(direction, cx));
+    }
+
+    /// Shows the next frame of the video, if the file is one and is paused.
+    pub fn step_frame(&mut self, cx: &mut Context<Self>) {
+        self.update_video(cx, |playback, _| playback.step_frame());
+    }
+
+    /// Turns looping the video on or off.
+    fn toggle_looping(&mut self, cx: &mut Context<Self>) {
+        self.update_video(cx, VideoPlayback::toggle_looping);
+    }
+
+    /// The playback speed of the current file: of its session, or where it
     /// was left while the tab is hidden, or else the speed a new one starts
     /// at.
     fn speed(&self, cx: &App) -> f32 {
@@ -617,9 +765,17 @@ impl Viewer {
                 .filter(|(key, _)| *key == self.key)
                 .map(|(_, resume)| resume.speed())
         };
+        let video_resumed = || {
+            self.video_resume
+                .as_ref()
+                .filter(|(key, _)| *key == self.key)
+                .map(|(_, resume)| resume.speed())
+        };
         self.playback_state(cx)
             .map(PlaybackState::speed)
+            .or_else(|| Some(self.video_playback(cx)?.state().speed()))
             .or_else(resumed)
+            .or_else(video_resumed)
             .unwrap_or(DEFAULT_PLAYBACK_SPEED)
     }
 
@@ -640,10 +796,15 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         if let TextInputEvent::Submitted(text) = event {
-            if let (Some(speed), Some(animation)) = (parse_speed(text), &self.animation) {
-                animation
-                    .playback
-                    .update(cx, |playback, cx| playback.set_speed(speed, cx));
+            if let Some(speed) = parse_speed(text) {
+                if let Some(animation) = &self.animation {
+                    animation
+                        .playback
+                        .update(cx, |playback, cx| playback.set_speed(speed, cx));
+                }
+                self.update_video(cx, |playback, cx| {
+                    playback.set_speed(speed, cx);
+                });
             }
             // The pane takes the focus back.
             window.blur(cx);
@@ -661,9 +822,29 @@ impl Viewer {
         Some(frame_at(x.into(), start.into(), length.into(), frame_count))
     }
 
+    /// The position of the video under `x` on the seek bar, once the duration
+    /// is known.
+    fn time_under(&self, x: Pixels, cx: &App) -> Option<Duration> {
+        let bounds = self.seek_bar?;
+        let duration = self.video_playback(cx)?.duration()?;
+        // The thumb stays within the bar.
+        let start = bounds.left() + SEEK_THUMB_SIZE * 0.5;
+        let length = bounds.size.width - SEEK_THUMB_SIZE;
+        Some(position_at(x.into(), start.into(), length.into(), duration))
+    }
+
     /// Starts dragging the seek bar, which moves to the frame under the
     /// mouse at once.
     fn on_seek_bar_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(position) = self.time_under(event.position.x, cx) {
+            self.update_video(cx, |playback, cx| {
+                playback.begin_scrub(cx);
+                playback.scrub_to(position, cx);
+            });
+            self.drag = Some(Drag::Scrub);
+            cx.notify();
+            return;
+        }
         let Some(frame) = self.frame_under(event.position.x, cx) else {
             return;
         };
@@ -680,6 +861,10 @@ impl Viewer {
 
     fn on_scrub(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if !matches!(self.drag, Some(Drag::Scrub)) {
+            return;
+        }
+        if let Some(position) = self.time_under(event.position.x, cx) {
+            self.update_video(cx, |playback, cx| playback.scrub_to(position, cx));
             return;
         }
         let Some(frame) = self.frame_under(event.position.x, cx) else {
@@ -700,6 +885,7 @@ impl Viewer {
         if let Some(animation) = &self.animation {
             animation.playback.update(cx, Playback::end_scrub);
         }
+        self.update_video(cx, VideoPlayback::end_scrub);
         cx.notify();
     }
 
@@ -707,6 +893,7 @@ impl Viewer {
         self.image = None;
         self.downscaled = None;
         self.animation = None;
+        self.video = None;
         self.clear_scrub();
         self.error = Some(error);
         self.transform.reset();
@@ -719,14 +906,21 @@ impl Viewer {
         cx.notify();
     }
 
+    /// The size in pixels of the image, or of the frames of the video, if it
+    /// is known.
+    fn media_size(&self, cx: &App) -> Option<(u32, u32)> {
+        if self.is_video() {
+            self.video_playback(cx)?.size()
+        } else {
+            Some(self.image.as_ref()?.1.size)
+        }
+    }
+
     /// The image and viewport sizes in logical pixels, if both are known.
-    fn sizes(&self) -> Option<(deltaflens_core::Size, deltaflens_core::Size)> {
-        let (_, picture) = self.image.as_ref()?;
+    fn sizes(&self, cx: &App) -> Option<(deltaflens_core::Size, deltaflens_core::Size)> {
+        let size = self.media_size(cx)?;
         let (bounds, scale_factor) = self.viewport?;
-        Some((
-            image_size(picture.size, scale_factor),
-            to_core_size(bounds.size),
-        ))
+        Some((image_size(size, scale_factor), to_core_size(bounds.size)))
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -734,7 +928,7 @@ impl Viewer {
             ScrollDelta::Lines(lines) => lines.y / LINES_PER_ZOOM_STEP,
             ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / PIXELS_PER_ZOOM_STEP,
         };
-        let (Some((image, viewport)), Some((bounds, _))) = (self.sizes(), self.viewport) else {
+        let (Some((image, viewport)), Some((bounds, _))) = (self.sizes(cx), self.viewport) else {
             return;
         };
         if steps == 0.0 {
@@ -765,7 +959,12 @@ impl Viewer {
         let path = self.key.path.clone();
         let this = cx.entity().downgrade();
         let open_command = self.settings.read(cx).settings().open_command.clone();
-        let playing = self.playback_state(cx).map(PlaybackState::is_playing);
+        let playing = self
+            .playback_state(cx)
+            .map(PlaybackState::is_playing)
+            .or_else(|| Some(self.video_playback(cx)?.state().is_playing()));
+        // A frame of a video is not copied as an image.
+        let image = !self.is_video();
         let menu = Menu::new(event.position)
             .when_some(playing, |menu, playing| {
                 let label = if playing { "Pause" } else { "Play" };
@@ -785,12 +984,14 @@ impl Viewer {
             )
             .action("Reset view", ResetView, true, window)
             .separator()
-            .item("Copy image", {
-                let this = this.clone();
-                let path = path.clone();
-                move |_, cx| {
-                    let _ = this.update(cx, |_, cx| Self::copy_image(&path, cx));
-                }
+            .when(image, |menu| {
+                menu.item("Copy image", {
+                    let this = this.clone();
+                    let path = path.clone();
+                    move |_, cx| {
+                        let _ = this.update(cx, |_, cx| Self::copy_image(&path, cx));
+                    }
+                })
             })
             .item("Copy path", {
                 let path = path.clone();
@@ -833,7 +1034,7 @@ impl Viewer {
         };
         let delta = event.position - *last;
         *last = event.position;
-        let Some((image, viewport)) = self.sizes() else {
+        let Some((image, viewport)) = self.sizes(cx) else {
             return;
         };
         self.transform.pan_by(to_core_point(delta), image, viewport);
@@ -852,6 +1053,10 @@ impl Viewer {
     /// shows, so that it is not enlarged: the downscaled one, the image
     /// itself, or the tiles of a large image that are on screen.
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_video() {
+            self.paint_video(bounds, window, cx);
+            return;
+        }
         let Some((key, picture)) = &self.image else {
             return;
         };
@@ -885,7 +1090,28 @@ impl Viewer {
             }
             None => paint_tiles(window, bounds, rect, picture, &self.key),
         };
-        let drawn = Some((key.clone(), tiles));
+        self.set_drawn_tiles(key.clone(), tiles, cx);
+    }
+
+    /// Draws the frame of the video shown, as large as an image of its size.
+    fn paint_video(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(playback) = self.video_playback(cx)
+            && let (Some(image), Some(size)) = (playback.image(), playback.size())
+        {
+            let rect = self.transform.image_rect(
+                image_size(size, window.scale_factor()),
+                to_core_size(bounds.size),
+            );
+            paint_image(window, bounds, rect, image, &self.key);
+        }
+        // Frees the tiles of the image drawn before, if any.
+        self.set_drawn_tiles(self.key.clone(), Vec::new(), cx);
+    }
+
+    /// Tells [`Images`] which `tiles` of the image of `key` are drawn, once
+    /// they change.
+    fn set_drawn_tiles(&mut self, key: ImageKey, tiles: Vec<usize>, cx: &mut Context<Self>) {
+        let drawn = Some((key, tiles));
         if self.drawn_tiles != drawn {
             self.drawn_tiles.clone_from(&drawn);
             if let Some((key, tiles)) = drawn {
@@ -899,65 +1125,68 @@ impl Viewer {
 }
 
 impl Viewer {
-    /// The bar over the bottom of an animation that plays and pauses it,
-    /// seeks in it, tells the frame shown and changes its speed. A press on it
-    /// does not reach the image, but still focuses the pane.
+    /// The bar over the bottom of an animation or a video that plays and
+    /// pauses it, seeks in it, tells where it is and changes its speed, and
+    /// for a video, whether it starts again at the end.
     fn render_controls(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         if self.error.is_some() {
             return None;
         }
-        let state = self.playback_state(cx)?;
-        let (playing, frame, frame_count) = (
-            state.is_playing(),
-            state.current_frame(),
-            state.frame_count(),
-        );
-        if frame_count < 2 {
-            return None;
-        }
         let theme = theme(cx);
-        let view = cx.entity();
-        let hover = theme.element_hover;
-        let icon_color = theme.text_strong;
-        let play_button = div()
-            .id("play-pause")
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(PLAY_BUTTON_SIZE)
-            .rounded_sm()
-            .hover(move |style| style.bg(hover))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_playback(cx)))
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, (), window, _| {
-                        paint_play_icon(playing, icon_color, bounds, window);
-                    },
-                )
-                .flex_shrink_0()
-                .size(PLAY_ICON_SIZE),
+        let video = self.video_playback(cx).map(|playback| {
+            let state = playback.state();
+            (
+                state.is_playing(),
+                state.is_looping(),
+                playback.position(),
+                playback.duration(),
+            )
+        });
+        let bar = if let Some((playing, looping, position, duration)) = video {
+            // The seek bar does nothing until the duration is known.
+            let fraction = duration.map(|_| position_fraction(position, duration));
+            Self::controls_bar(&theme, cx)
+                .child(Self::play_button(playing, &theme, cx))
+                .child(Self::seek_bar(fraction, &theme, cx))
+                .child(time_readout(position, duration))
+                .child(self.render_speed(&theme, cx))
+                .child(Self::loop_button(looping, &theme, cx))
+        } else {
+            let state = self.playback_state(cx)?;
+            let (playing, frame, frame_count) = (
+                state.is_playing(),
+                state.current_frame(),
+                state.frame_count(),
             );
-        let fraction = seek_fraction(frame, frame_count);
-        let seek_bar = div()
-            .w(SEEK_BAR_WIDTH)
-            .min_w(MIN_SEEK_BAR_WIDTH)
-            .h(SEEK_BAR_HEIGHT)
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_seek_bar_down))
-            .child(
-                canvas(
-                    move |bounds, _, cx| {
-                        view.update(cx, |this, _| this.seek_bar = Some(bounds));
-                    },
-                    move |bounds, (), window, _| {
-                        paint_seek_bar(bounds, fraction, &theme, window);
-                    },
-                )
-                .size_full(),
-            );
-        let speed = self.render_speed(&theme, cx);
-        let bar = div()
+            if frame_count < 2 {
+                return None;
+            }
+            let fraction = seek_fraction(frame, frame_count);
+            Self::controls_bar(&theme, cx)
+                .child(Self::play_button(playing, &theme, cx))
+                .child(Self::seek_bar(Some(fraction), &theme, cx))
+                .child(frame_counter(frame, frame_count))
+                .child(self.render_speed(&theme, cx))
+        };
+        // Centered by a box across the viewer that has no listeners, so that
+        // the image can be panned beside the bar.
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_3()
+                .px_3()
+                .flex()
+                .justify_center()
+                .child(bar),
+        )
+    }
+
+    /// The box of the controls. A press on it does not reach the image, but
+    /// still focuses the pane.
+    fn controls_bar(theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        div()
             .flex()
             .items_center()
             .gap_2()
@@ -986,23 +1215,66 @@ impl Viewer {
             )
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(play_button)
-            .child(seek_bar)
-            .child(frame_counter(frame, frame_count))
-            .child(speed);
-        // Centered by a box across the viewer that has no listeners, so that
-        // the image can be panned beside the bar.
-        Some(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_3()
-                .px_3()
-                .flex()
-                .justify_center()
-                .child(bar),
-        )
+    }
+
+    /// The button that plays and pauses, showing a pause icon while
+    /// `playing`.
+    fn play_button(
+        playing: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let hover = theme.element_hover;
+        let icon_color = theme.text_strong;
+        div()
+            .id("play-pause")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(PLAY_BUTTON_SIZE)
+            .rounded_sm()
+            .hover(move |style| style.bg(hover))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_playback(cx)))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        paint_play_icon(playing, icon_color, bounds, window);
+                    },
+                )
+                .flex_shrink_0()
+                .size(PLAY_ICON_SIZE),
+            )
+    }
+
+    /// The seek bar, with its thumb `fraction` of the way along, or dimmed
+    /// and doing nothing if it is `None`.
+    fn seek_bar(
+        fraction: Option<f32>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let view = cx.entity();
+        let theme = *theme;
+        div()
+            .w(SEEK_BAR_WIDTH)
+            .min_w(MIN_SEEK_BAR_WIDTH)
+            .h(SEEK_BAR_HEIGHT)
+            .when(fraction.is_some(), |this| {
+                this.on_mouse_down(MouseButton::Left, cx.listener(Self::on_seek_bar_down))
+            })
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        view.update(cx, |this, _| this.seek_bar = Some(bounds));
+                    },
+                    move |bounds, (), window, _| {
+                        paint_seek_bar(bounds, fraction, &theme, window);
+                    },
+                )
+                .size_full(),
+            )
     }
 
     /// The part of the controls that changes the speed: buttons that step it
@@ -1010,9 +1282,14 @@ impl Viewer {
     /// takes one typed in. A press on the field focuses it rather than the
     /// pane.
     fn render_speed(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (slower, faster) = self.playback_state(cx).map_or((false, false), |state| {
-            (state.can_decrease_speed(), state.can_increase_speed())
-        });
+        let (slower, faster) = self
+            .playback_state(cx)
+            .map(|state| (state.can_decrease_speed(), state.can_increase_speed()))
+            .or_else(|| {
+                let state = self.video_playback(cx)?.state();
+                Some((state.can_decrease_speed(), state.can_increase_speed()))
+            })
+            .unwrap_or_default();
         div()
             .flex()
             .flex_shrink_0()
@@ -1044,6 +1321,39 @@ impl Viewer {
                 theme,
                 cx.listener(|this, _: &ClickEvent, _, cx| this.increase_speed(cx)),
             ))
+    }
+
+    /// The button that turns looping a video on and off, which stands out
+    /// while it is on.
+    fn loop_button(
+        looping: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let hover = theme.element_hover;
+        let button = div()
+            .id("loop")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .h(LOOP_BUTTON_HEIGHT)
+            .px_1p5()
+            .rounded_sm()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_looping(cx)))
+            .when(looping, |this| this.bg(hover).text_color(theme.accent))
+            .when(!looping, |this| {
+                this.text_color(theme.text_strong)
+                    .hover(move |style| style.bg(hover))
+            })
+            .child("Loop");
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .pl_2()
+            .border_l_1()
+            .border_color(theme.menu_border)
+            .child(button)
     }
 }
 
@@ -1150,9 +1460,23 @@ fn frame_counter(frame: usize, frame_count: usize) -> impl IntoElement {
         .child(format!("{} / {frame_count}", frame + 1))
 }
 
-/// A button of the controls of an animation that steps its speed, drawn
-/// dimmed and doing nothing unless `enabled`. A press on it does not pan the
-/// image, as the controls take it.
+/// Where a video is and how long it is, in room wide enough for the longest
+/// time, so that the bar keeps its width as it changes.
+fn time_readout(position: Duration, duration: Option<Duration>) -> impl IntoElement {
+    let widest = format_position(duration.unwrap_or(position), duration);
+    #[expect(clippy::cast_precision_loss)]
+    let characters = widest.chars().count() as f32;
+    div()
+        .flex_shrink_0()
+        .min_w(px(DIGIT_WIDTH * characters))
+        .text_right()
+        .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+        .child(format_position(position, duration))
+}
+
+/// A button of the controls of an animation or a video that steps its
+/// speed, drawn dimmed and doing nothing unless `enabled`. A press on it does
+/// not pan the image, as the controls take it.
 fn speed_button(
     id: &'static str,
     label: &'static str,
@@ -1204,8 +1528,14 @@ fn paint_play_icon(playing: bool, color: Rgba, bounds: Bounds<Pixels>, window: &
 }
 
 /// Draws a seek bar over `bounds`, with its thumb `fraction` of the way
-/// along. The thumb stays within the bounds.
-fn paint_seek_bar(bounds: Bounds<Pixels>, fraction: f32, theme: &Theme, window: &mut Window) {
+/// along, or only its track, dimmed, if it is `None`. The thumb stays within
+/// the bounds.
+fn paint_seek_bar(
+    bounds: Bounds<Pixels>,
+    fraction: Option<f32>,
+    theme: &Theme,
+    window: &mut Window,
+) {
     let radius = SEEK_THUMB_SIZE * 0.5;
     let center_y = bounds.center().y;
     let start = bounds.left() + radius;
@@ -1215,6 +1545,10 @@ fn paint_seek_bar(bounds: Bounds<Pixels>, fraction: f32, theme: &Theme, window: 
         size(length, SEEK_TRACK_HEIGHT),
     );
     let rounding = SEEK_TRACK_HEIGHT * 0.5;
+    let Some(fraction) = fraction else {
+        window.paint_quad(fill(track, theme.text_disabled).corner_radii(rounding));
+        return;
+    };
     window.paint_quad(fill(track, theme.menu_border).corner_radii(rounding));
     let thumb_x = start + length * fraction;
     let played = Bounds::new(track.origin, size(thumb_x - start, SEEK_TRACK_HEIGHT));
