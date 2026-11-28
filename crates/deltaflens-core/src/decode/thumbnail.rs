@@ -1,33 +1,34 @@
-//! Small versions of images for the explorer.
+//! Small versions of images and videos for the explorer.
 
 use std::path::Path;
 
-use eyre::{Result, eyre};
-use image::{RgbaImage, imageops};
+use eyre::Result;
 
 use super::{DecodedImage, decode};
+use crate::{downscale, is_supported_video, video::thumbnail_frame};
 
-/// Decodes `path` and shrinks it to fit in a `max_size` square, keeping the
-/// aspect ratio. Images that already fit are not enlarged.
+/// Decodes `path`, or takes a frame of it if it is a video, and shrinks it to
+/// fit in a `max_size` square, keeping the aspect ratio. Images that already
+/// fit are not enlarged.
+///
+/// The frame of a video is a keyframe a tenth of the way in, at most five
+/// seconds in, or the first frame if it cannot be sought in.
 ///
 /// # Errors
 ///
-/// Returns an error if [`decode`] fails.
+/// Returns an error if [`decode`] fails, or if no frame of the video can be
+/// taken.
 pub fn thumbnail(path: &Path, max_size: u32) -> Result<DecodedImage> {
-    let image = decode(path)?;
+    let image = if is_supported_video(path) {
+        thumbnail_frame(path)?
+    } else {
+        decode(path)?
+    };
     let (width, height) = fit_within(image.width, image.height, max_size);
     if (width, height) == (image.width, image.height) {
         return Ok(image);
     }
-    // The pixels are BGRA, but averaging does not depend on the channel order.
-    let buffer = RgbaImage::from_raw(image.width, image.height, image.pixels)
-        .ok_or_else(|| eyre!("pixel buffer does not match the image size"))?;
-    let small = imageops::thumbnail(&buffer, width, height);
-    Ok(DecodedImage {
-        width,
-        height,
-        pixels: small.into_raw(),
-    })
+    downscale(&image.pixels, (image.width, image.height), (width, height))
 }
 
 /// The size of a `width` x `height` image shrunk to fit in a `max_size`
@@ -106,5 +107,93 @@ mod tests {
     #[test]
     fn thumbnail_of_corrupt_image_fails() {
         assert!(thumbnail(&fixture("truncated.png"), 256).is_err());
+    }
+
+    #[cfg(not(feature = "video"))]
+    #[test]
+    fn thumbnail_of_video_fails_without_its_feature() {
+        assert!(thumbnail(&fixture("rgb-16x8.webm"), 256).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "video"))]
+mod video_tests {
+    use std::{
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    fn pixel(image: &DecodedImage, x: u32, y: u32) -> [u8; 4] {
+        image.pixels().as_chunks::<4>().0[(y * image.width() + x) as usize]
+    }
+
+    /// For lossy formats.
+    #[track_caller]
+    fn assert_close(actual: [u8; 4], expected: [u8; 4]) {
+        let close = actual
+            .iter()
+            .zip(expected)
+            .all(|(&a, e)| a.abs_diff(e) <= 24);
+        assert!(close, "{actual:?} is not close to {expected:?}");
+    }
+
+    #[test]
+    fn thumbnail_of_video_keeps_small_frames() {
+        // Its only keyframe is the first, which is red.
+        let image = thumbnail(&fixture("rgb-16x8.webm"), 256).unwrap();
+        assert_eq!((image.width(), image.height()), (16, 8));
+        assert_eq!(image.pixels().len(), 16 * 8 * 4);
+        assert_close(pixel(&image, 8, 4), RED);
+    }
+
+    #[test]
+    fn thumbnail_of_video_shrinks_large_frames() {
+        let image = thumbnail(&fixture("rgb-16x8.webm"), 8).unwrap();
+        assert_eq!((image.width(), image.height()), (8, 4));
+        for &pixel in image.pixels().as_chunks::<4>().0 {
+            assert_close(pixel, RED);
+        }
+    }
+
+    #[test]
+    fn thumbnail_of_video_is_a_tenth_of_the_way_in() {
+        // Red only for its first 0.2 of 4 seconds, with keyframes every 0.2.
+        let image = thumbnail(&fixture("keyframes-16x8.webm"), 256).unwrap();
+        assert_close(pixel(&image, 8, 4), BLUE);
+    }
+
+    #[test]
+    fn thumbnail_of_video_is_upright() {
+        // Stored as 16 x 8 with red on the left and blue on the right, to be
+        // shown turned 90° clockwise, with red on top.
+        let image = thumbnail(&fixture("rotate-90-16x8.mp4"), 256).unwrap();
+        assert_eq!((image.width(), image.height()), (8, 16));
+        assert_close(pixel(&image, 4, 3), RED);
+        assert_close(pixel(&image, 4, 12), BLUE);
+    }
+
+    #[test]
+    fn thumbnail_of_corrupt_video_fails_at_once() {
+        for name in ["truncated.webm", "audio-only.webm", "missing.webm"] {
+            let started = Instant::now();
+            assert!(thumbnail(&fixture(name), 256).is_err(), "{name}");
+            // Well within the time a stalled video is given.
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{name}: {:?}",
+                started.elapsed()
+            );
+        }
     }
 }

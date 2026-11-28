@@ -435,6 +435,33 @@ mod tests {
         assert_eq!(cached_files(&cache, "normal"), Vec::<PathBuf>::new());
     }
 
+    #[cfg(feature = "video")]
+    #[test]
+    fn video_thumbnail_is_saved_and_read_from_the_cache() {
+        let dir = TempDir::with_files("cache-video", &[]);
+        let video_path = dir.path().join("a.webm");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgb-16x8.webm");
+        fs::copy(fixture, &video_path).unwrap();
+        set_mtime(&video_path, 1_000_000);
+        let cache = ThumbnailCache::new(dir.path().join("thumbnails"));
+
+        let image = cache.get_or_create(&video_path, 128).unwrap();
+        assert_eq!((image.width(), image.height()), (16, 8));
+        let files = cached_files(&cache, "normal");
+        assert_eq!(files.len(), 1);
+        let decoder = png::Decoder::new(BufReader::new(File::open(&files[0]).unwrap()));
+        let info = decoder.read_info().unwrap().info().clone();
+        assert!(records(&info, &source(&video_path).unwrap()));
+
+        // Same size and modification time, but no longer a video: only the
+        // cached thumbnail can be read.
+        let size = fs::metadata(&video_path).unwrap().len();
+        fs::write(&video_path, vec![0; usize::try_from(size).unwrap()]).unwrap();
+        set_mtime(&video_path, 1_000_000);
+        let cached = cache.get_or_create(&video_path, 128).unwrap();
+        assert_eq!(cached, image);
+    }
+
     #[test]
     fn corrupt_cached_thumbnail_is_replaced() {
         let dir = TempDir::with_files("cache-corrupt", &[]);

@@ -5,7 +5,7 @@ use std::{
 
 use eyre::{Result, WrapErr};
 
-use crate::{is_supported_image, platform::is_hidden};
+use crate::{is_supported_image, is_supported_media, platform::is_hidden};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -13,91 +13,117 @@ pub enum Direction {
     Next,
 }
 
-/// Lists the files in `dir` that [`is_supported_image`] accepts, in natural
-/// order of their file names. Hidden files, whose names start with a dot, are
-/// left out unless `show_hidden` is set, as in the explorer.
+impl Direction {
+    fn opposite(self) -> Self {
+        match self {
+            Self::Previous => Self::Next,
+            Self::Next => Self::Previous,
+        }
+    }
+}
+
+/// Lists the files in `dir` that [`is_supported_media`] accepts, images and
+/// videos together, in natural order of their file names. Hidden files, whose
+/// names start with a dot, are left out unless `show_hidden` is set, as in the
+/// explorer.
 ///
 /// # Errors
 ///
 /// Returns an error if the directory cannot be read.
-pub fn list_images(dir: &Path, show_hidden: bool) -> Result<Vec<PathBuf>> {
-    list_images_inner(dir, show_hidden)
-        .wrap_err_with(|| format!("failed to list {}", dir.display()))
+pub fn list_media(dir: &Path, show_hidden: bool) -> Result<Vec<PathBuf>> {
+    list_media_inner(dir, show_hidden).wrap_err_with(|| format!("failed to list {}", dir.display()))
 }
 
-fn list_images_inner(dir: &Path, show_hidden: bool) -> Result<Vec<PathBuf>> {
-    let mut images = Vec::new();
+fn list_media_inner(dir: &Path, show_hidden: bool) -> Result<Vec<PathBuf>> {
+    let mut media = Vec::new();
     for entry in dir.read_dir()? {
         let path = entry?.path();
         let shown = show_hidden || !is_hidden(&path);
         // `is_file` follows symbolic links.
-        if shown && is_supported_image(&path) && path.is_file() {
-            images.push(path);
+        if shown && is_supported_media(&path) && path.is_file() {
+            media.push(path);
         }
     }
-    images.sort_by(|a, b| compare_names(a, b));
-    Ok(images)
+    media.sort_by(|a, b| compare_names(a, b));
+    Ok(media)
 }
 
-/// Returns the image next to `current` in `images`, which must be sorted by
-/// [`list_images`]. Wraps around at both ends.
+/// Returns the file next to `current` in `media`, which must be sorted by
+/// [`list_media`]. Wraps around at both ends.
 ///
-/// If `current` is not in `images`, returns the image that would be next to
-/// it. Returns `None` if `images` is empty.
+/// If `current` is not in `media`, returns the file that would be next to it.
+/// Returns `None` if `media` is empty.
 #[must_use]
-pub fn neighbor_image<'a>(
-    images: &'a [PathBuf],
+pub fn neighbor_media<'a>(
+    media: &'a [PathBuf],
     current: &Path,
     direction: Direction,
 ) -> Option<&'a Path> {
-    if images.is_empty() {
+    if media.is_empty() {
         return None;
     }
-    let index = images.binary_search_by(|image| compare_names(image, current));
+    let index = media.binary_search_by(|file| compare_names(file, current));
     let next = match (index, direction) {
         (Ok(index), Direction::Next) => index + 1,
-        // The image at the insertion point is the next one.
+        // The file at the insertion point is the next one.
         (Err(index), Direction::Next) => index,
         (Ok(index) | Err(index), Direction::Previous) => {
-            index.checked_sub(1).unwrap_or(images.len() - 1)
+            index.checked_sub(1).unwrap_or(media.len() - 1)
         }
     };
-    Some(&images[next % images.len()])
+    Some(&media[next % media.len()])
 }
 
 /// Returns the images to decode ahead of time around `current`, the most
 /// likely to be shown next first: up to `count` images in `direction`, then up
-/// to `count` images the other way. `images` must be sorted by
-/// [`list_images`]. Wraps around at both ends like [`neighbor_image`].
+/// to `count` images the other way. `media` must be sorted by [`list_media`].
+/// Wraps around at both ends like [`neighbor_media`].
 ///
-/// Neither `current` nor any image is returned twice, so a small folder gives
-/// fewer images.
+/// Videos are played rather than decoded, so they are passed over and leave
+/// room for the images beyond them. Neither `current` nor any image is
+/// returned twice, so a small folder gives fewer images.
 #[must_use]
 pub fn prefetch_images<'a>(
-    images: &'a [PathBuf],
+    media: &'a [PathBuf],
     current: &Path,
     direction: Direction,
     count: usize,
 ) -> Vec<&'a Path> {
-    let opposite = match direction {
-        Direction::Previous => Direction::Next,
-        Direction::Next => Direction::Previous,
-    };
     let mut prefetch: Vec<&Path> = Vec::new();
-    for direction in [direction, opposite] {
-        let mut from = current;
-        for _ in 0..count {
-            let Some(image) = neighbor_image(images, from, direction) else {
-                break;
-            };
-            if image == current || prefetch.contains(&image) {
+    for direction in [direction, direction.opposite()] {
+        let images = around(media, current, direction)
+            .filter(|file| is_supported_image(file))
+            .take(count);
+        for image in images {
+            if prefetch.contains(&image) {
                 break;
             }
             prefetch.push(image);
-            from = image;
         }
     }
     prefetch
+}
+
+/// The files of `media` from the one next to `current` in `direction` on,
+/// wrapping around, each once and without `current`.
+fn around<'a>(
+    media: &'a [PathBuf],
+    current: &Path,
+    direction: Direction,
+) -> impl Iterator<Item = &'a Path> {
+    let len = media.len();
+    let search = media.binary_search_by(|file| compare_names(file, current));
+    // `media` is not empty if `current` is in it.
+    let others = if search.is_ok() { len - 1 } else { len };
+    (1..=others).map(move |step| {
+        let at = match (search, direction) {
+            (Ok(index), Direction::Next) => index + step,
+            // The file at the insertion point is the next one.
+            (Err(index), Direction::Next) => index + step - 1,
+            (Ok(index) | Err(index), Direction::Previous) => index + len - step,
+        };
+        media[at % len].as_path()
+    })
 }
 
 /// Natural, case-insensitive order of file names. Ties are broken so that the
@@ -128,28 +154,28 @@ mod tests {
     }
 
     fn neighbor(images: &[PathBuf], current: &str, direction: Direction) -> Option<String> {
-        neighbor_image(images, &Path::new("/d").join(current), direction)
+        neighbor_media(images, &Path::new("/d").join(current), direction)
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
     }
 
     #[test]
-    fn list_images_in_natural_order() {
+    fn list_media_in_natural_order() {
         let dir = TempDir::with_files("folder-natural", &["img10.png", "img2.png", "img1.png"]);
-        let images = list_images(dir.path(), false).unwrap();
+        let images = list_media(dir.path(), false).unwrap();
         assert_eq!(dir.names(&images), ["img1.png", "img2.png", "img10.png"]);
     }
 
     #[test]
-    fn list_images_ignores_case() {
+    fn list_media_ignores_case() {
         let dir = TempDir::with_files("folder-case", &["b.png", "A.png", "c.JPG"]);
-        let images = list_images(dir.path(), false).unwrap();
+        let images = list_media(dir.path(), false).unwrap();
         assert_eq!(dir.names(&images), ["A.png", "b.png", "c.JPG"]);
     }
 
     #[test]
-    fn list_images_includes_avif_only_with_its_feature() {
+    fn list_media_includes_avif_only_with_its_feature() {
         let dir = TempDir::with_files("folder-avif", &["a.png", "b.avif"]);
-        let images = list_images(dir.path(), false).unwrap();
+        let images = list_media(dir.path(), false).unwrap();
         let expected: &[&str] = if cfg!(feature = "avif") {
             &["a.png", "b.avif"]
         } else {
@@ -159,37 +185,53 @@ mod tests {
     }
 
     #[test]
-    fn list_images_skips_unsupported_files_and_directories() {
+    fn list_media_includes_videos_only_with_their_feature() {
+        let dir = TempDir::with_files(
+            "folder-video",
+            &["c.png", "a.MP4", "b.webm", "d.jxl", "e.txt"],
+        );
+        fs::create_dir(dir.path().join("f.mkv")).unwrap();
+        let media = list_media(dir.path(), false).unwrap();
+        let expected: &[&str] = if cfg!(feature = "video") {
+            &["a.MP4", "b.webm", "c.png", "d.jxl"]
+        } else {
+            &["c.png", "d.jxl"]
+        };
+        assert_eq!(dir.names(&media), expected);
+    }
+
+    #[test]
+    fn list_media_skips_unsupported_files_and_directories() {
         let dir = TempDir::with_files("folder-unsupported", &["a.png", "notes.txt", "b.dds", "c"]);
         fs::create_dir(dir.path().join("folder.png")).unwrap();
-        let images = list_images(dir.path(), false).unwrap();
+        let images = list_media(dir.path(), false).unwrap();
         assert_eq!(dir.names(&images), ["a.png"]);
     }
 
     #[test]
-    fn list_images_includes_hidden_files_when_shown() {
+    fn list_media_includes_hidden_files_when_shown() {
         let dir = TempDir::with_files("folder-hidden-shown", &["a.png", ".b.png"]);
-        let images = list_images(dir.path(), true).unwrap();
+        let images = list_media(dir.path(), true).unwrap();
         assert_eq!(dir.names(&images), [".b.png", "a.png"]);
     }
 
     #[test]
-    fn list_images_skips_hidden_files() {
+    fn list_media_skips_hidden_files() {
         let dir = TempDir::with_files("folder-hidden", &["a.png", ".b.png", "c.png"]);
-        let images = list_images(dir.path(), false).unwrap();
+        let images = list_media(dir.path(), false).unwrap();
         assert_eq!(dir.names(&images), ["a.png", "c.png"]);
     }
 
     #[test]
     fn hidden_image_moves_to_the_images_around_it() {
         let dir = TempDir::with_files("folder-hidden-neighbor", &["a.png", ".b.png", "c.png"]);
-        let images = list_images(dir.path(), false).unwrap();
+        let images = list_media(dir.path(), false).unwrap();
         let hidden = dir.path().join(".b.png");
         let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
         // ".b.png" sorts before "a.png", as the dot comes first.
-        let next = neighbor_image(&images, &hidden, Direction::Next).unwrap();
+        let next = neighbor_media(&images, &hidden, Direction::Next).unwrap();
         assert_eq!(name(next), "a.png");
-        let previous = neighbor_image(&images, &hidden, Direction::Previous).unwrap();
+        let previous = neighbor_media(&images, &hidden, Direction::Previous).unwrap();
         assert_eq!(name(previous), "c.png");
         let prefetch: Vec<String> = prefetch_images(&images, &hidden, Direction::Next, 2)
             .into_iter()
@@ -199,18 +241,18 @@ mod tests {
     }
 
     #[test]
-    fn list_images_of_empty_directory() {
+    fn list_media_of_empty_directory() {
         let dir = TempDir::with_files("folder-empty", &[]);
         assert_eq!(
-            list_images(dir.path(), false).unwrap(),
+            list_media(dir.path(), false).unwrap(),
             Vec::<PathBuf>::new()
         );
     }
 
     #[test]
-    fn list_images_of_missing_directory_fails() {
+    fn list_media_of_missing_directory_fails() {
         let dir = TempDir::with_files("folder-missing", &[]);
-        assert!(list_images(&dir.path().join("missing"), false).is_err());
+        assert!(list_media(&dir.path().join("missing"), false).is_err());
     }
 
     #[test]
@@ -338,6 +380,65 @@ mod tests {
             prefetch(&images, "a.png", Direction::Next),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn neighbor_goes_through_images_and_videos_in_order() {
+        let media = paths(&["a.png", "b.mp4", "c.mp4", "d.png"]);
+        assert_eq!(neighbor(&media, "a.png", Direction::Next).unwrap(), "b.mp4");
+        assert_eq!(neighbor(&media, "b.mp4", Direction::Next).unwrap(), "c.mp4");
+        assert_eq!(neighbor(&media, "c.mp4", Direction::Next).unwrap(), "d.png");
+        assert_eq!(
+            neighbor(&media, "d.png", Direction::Previous).unwrap(),
+            "c.mp4"
+        );
+        assert_eq!(
+            neighbor(&media, "a.png", Direction::Previous).unwrap(),
+            "d.png"
+        );
+    }
+
+    #[test]
+    fn prefetch_passes_over_videos() {
+        // Not even with the `video` feature are videos decoded as images.
+        let media = paths(&["a.png", "b.mp4", "c.mp4", "d.png"]);
+        assert_eq!(prefetch(&media, "a.png", Direction::Next), ["d.png"]);
+        assert_eq!(prefetch(&media, "d.png", Direction::Previous), ["a.png"]);
+    }
+
+    #[test]
+    fn videos_leave_room_for_the_images_beyond_them() {
+        let media = paths(&[
+            "a.png", "b.mp4", "c.png", "d.webm", "e.png", "f.png", "g.mkv", "h.png",
+        ]);
+        assert_eq!(
+            prefetch(&media, "c.png", Direction::Next),
+            ["e.png", "f.png", "a.png", "h.png"]
+        );
+        assert_eq!(
+            prefetch(&media, "c.png", Direction::Previous),
+            ["a.png", "h.png", "e.png", "f.png"]
+        );
+    }
+
+    #[test]
+    fn prefetch_from_a_video_gives_the_images_around_it() {
+        let media = paths(&["a.png", "b.png", "c.mp4", "d.png", "e.png"]);
+        assert_eq!(
+            prefetch(&media, "c.mp4", Direction::Next),
+            ["d.png", "e.png", "b.png", "a.png"]
+        );
+    }
+
+    #[test]
+    fn prefetch_in_folder_of_videos_is_empty() {
+        let media = paths(&["a.mp4", "b.webm", "c.mkv"]);
+        for current in ["a.mp4", "b.webm", "missing.mp4"] {
+            assert_eq!(
+                prefetch(&media, current, Direction::Next),
+                Vec::<String>::new()
+            );
+        }
     }
 
     #[test]

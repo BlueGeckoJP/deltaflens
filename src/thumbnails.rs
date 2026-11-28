@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use deltaflens_core::{LruCache, platform::ThumbnailCache, thumbnail};
+use deltaflens_core::{LruCache, is_supported_video, platform::ThumbnailCache, thumbnail};
 use eyre::Result;
 use gpui::{Context, RenderImage, prelude::*};
 
@@ -21,6 +21,10 @@ const MAX_PENDING: usize = 1024;
 /// At most this many thumbnails are made at once. Each one decodes the whole
 /// image first, which is about 33 MB for 4K.
 const MAX_PARALLEL: usize = 8;
+/// At most this many of them are of videos, each of which runs a pipeline of
+/// `GStreamer` with threads of its own, so that a folder of many videos does
+/// not start as many pipelines.
+const MAX_PARALLEL_VIDEOS: usize = 2;
 
 /// Identifies a thumbnail.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -99,9 +103,20 @@ impl Thumbnails {
         self.pending_set = self.pending.iter().cloned().collect();
     }
 
+    /// Starts the latest requests, as many as may be made at once. While as
+    /// many videos as may be are in progress, the latest images start
+    /// instead.
     fn start_pending(&mut self, cx: &mut Context<Self>) {
         while self.in_progress.len() < self.parallel {
-            let Some(key) = self.pending.pop_back() else {
+            let videos = self
+                .in_progress
+                .iter()
+                .filter(|key| is_supported_video(&key.path))
+                .count();
+            let next = latest_startable(&self.pending, videos < MAX_PARALLEL_VIDEOS, |key| {
+                is_supported_video(&key.path)
+            });
+            let Some(key) = next.and_then(|index| self.pending.remove(index)) else {
                 break;
             };
             self.pending_set.remove(&key);
@@ -148,5 +163,45 @@ impl Thumbnails {
             }
         }
         self.start_pending(cx);
+    }
+}
+
+/// The index in `pending` of the latest request that can start: of any, or of
+/// an image unless `video_allowed`.
+fn latest_startable<T>(
+    pending: &VecDeque<T>,
+    video_allowed: bool,
+    is_video: impl Fn(&T) -> bool,
+) -> Option<usize> {
+    pending
+        .iter()
+        .rposition(|request| video_allowed || !is_video(request))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_video(request: &&str) -> bool {
+        request.starts_with("video")
+    }
+
+    #[test]
+    fn latest_request_starts_first() {
+        let pending = VecDeque::from(["image a", "video b", "image c", "video d"]);
+        assert_eq!(latest_startable(&pending, true, is_video), Some(3));
+    }
+
+    #[test]
+    fn images_start_while_videos_wait() {
+        let pending = VecDeque::from(["image a", "image b", "video c", "video d"]);
+        assert_eq!(latest_startable(&pending, false, is_video), Some(1));
+    }
+
+    #[test]
+    fn nothing_starts_if_only_videos_wait() {
+        let pending = VecDeque::from(["video a", "video b"]);
+        assert_eq!(latest_startable(&pending, false, is_video), None);
+        assert_eq!(latest_startable(&VecDeque::new(), true, is_video), None);
     }
 }
