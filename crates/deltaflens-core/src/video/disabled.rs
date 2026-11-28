@@ -1,0 +1,62 @@
+//! The player without the `video` feature, which opens nothing. It has the
+//! items of `player`, so that the UI is the same either way.
+
+use std::{convert::Infallible, path::Path, time::Duration};
+
+use eyre::{Result, bail};
+
+use super::{VideoEvent, VideoStart};
+
+/// Never made, as [`open`](Self::open) always fails.
+pub struct VideoPlayer {
+    never: Infallible,
+}
+
+impl VideoPlayer {
+    /// Fails, as deltaflens is built without the `video` feature.
+    ///
+    /// # Errors
+    ///
+    /// Always.
+    pub fn open(
+        path: &Path,
+        _start: &VideoStart,
+        _max_size: u32,
+        _wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        bail!(
+            "failed to play {}: deltaflens is built without videos",
+            path.display()
+        )
+    }
+
+    #[must_use]
+    pub fn take_events(&self) -> Vec<VideoEvent> {
+        match self.never {}
+    }
+
+    pub fn play(&self) {
+        match self.never {}
+    }
+
+    pub fn pause(&self) {
+        match self.never {}
+    }
+
+    pub fn seek(&self, _position: Duration, _accurate: bool) {
+        match self.never {}
+    }
+
+    pub fn set_speed(&self, _speed: f32) {
+        match self.never {}
+    }
+
+    pub fn step_frame(&self) {
+        match self.never {}
+    }
+
+    #[must_use]
+    pub fn position(&self) -> Option<Duration> {
+        match self.never {}
+    }
+}

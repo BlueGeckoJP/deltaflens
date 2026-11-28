@@ -6,14 +6,14 @@ use std::{ops::RangeInclusive, time::Duration};
 
 use crate::LoopCount;
 
-/// The speed an animation plays at first, as the file records it.
+/// The speed an animation or a video plays at first, as the file records it.
 pub const DEFAULT_PLAYBACK_SPEED: f32 = 1.0;
 
 /// The speeds that stepping the speed down and up goes through.
 const PLAYBACK_SPEED_PRESETS: [f32; 6] = [0.25, 0.5, 1.0, 1.5, 2.0, 3.0];
 
-/// The speeds an animation can play at.
-const PLAYBACK_SPEED_RANGE: RangeInclusive<f32> = 0.05..=16.0;
+/// The speeds an animation or a video can play at.
+pub(crate) const PLAYBACK_SPEED_RANGE: RangeInclusive<f32> = 0.05..=16.0;
 
 /// Reads a speed typed by the user, such as `1.5` or `2x`, with spaces around
 /// it. Returns `None` unless it is a number in the range speeds can be, from
@@ -65,7 +65,7 @@ pub fn scale_delay(delay: Duration, speed: f32) -> Duration {
 
 /// The fastest preset slower than `speed`. Speeds are compared exactly, as
 /// they are never computed.
-fn slower_preset(speed: f32) -> Option<f32> {
+pub(crate) fn slower_preset(speed: f32) -> Option<f32> {
     PLAYBACK_SPEED_PRESETS
         .into_iter()
         .rev()
@@ -73,7 +73,7 @@ fn slower_preset(speed: f32) -> Option<f32> {
 }
 
 /// The slowest preset faster than `speed`.
-fn faster_preset(speed: f32) -> Option<f32> {
+pub(crate) fn faster_preset(speed: f32) -> Option<f32> {
     PLAYBACK_SPEED_PRESETS
         .into_iter()
         .find(|&preset| preset > speed)

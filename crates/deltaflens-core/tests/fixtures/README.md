@@ -359,3 +359,33 @@ std::fs::write("anim-rgb.jxl", encode(4, 2, (30, 3), 0, &[full(RED, 1), full(GRE
 std::fs::write("anim-loop2.jxl", encode(4, 2, (1000, 1), 2, &[full(RED, 50), full(BLUE, 0)])).unwrap();
 std::fs::write("anim-blend.jxl", encode(4, 2, (1000, 1), 0, &[first, half(GREEN, 2, 1), half(BLUE, 0, 0)])).unwrap();
 ```
+
+## Videos
+
+Made with FFmpeg 9. `rgb-16x8.webm` is VP8, 16 x 8 at 10 frames per second,
+red, green and blue for a second each, with a keyframe only at the start and
+a silent Opus track. `rotate-90-16x8.mp4` is H.264, red on the left and blue
+on the right, to be shown turned 90° clockwise. `wide-8200x8.webm` is wider
+than a texture. `truncated.webm` is cut short, and `audio-only.webm` has no
+video:
+
+```sh
+ffmpeg -f lavfi -i "color=red:s=16x8:r=10:d=1,format=yuv420p" \
+    -f lavfi -i "color=lime:s=16x8:r=10:d=1,format=yuv420p" \
+    -f lavfi -i "color=blue:s=16x8:r=10:d=1,format=yuv420p" \
+    -f lavfi -i "anullsrc=r=48000:cl=mono" \
+    -filter_complex "[0][1][2]concat=n=3:v=1:a=0[v]" -map "[v]" -map 3:a -t 3 \
+    -c:v libvpx -b:v 20k -g 30 -auto-alt-ref 0 -c:a libopus -b:a 6k -fflags +bitexact \
+    rgb-16x8.webm
+ffmpeg -f lavfi -i "color=red:s=8x8:r=10:d=1[l];color=blue:s=8x8:r=10:d=1[r];[l][r]hstack,format=yuv420p" \
+    -c:v libx264 -preset veryslow -crf 20 -g 10 -fflags +bitexact -an plain.mp4
+# The display matrix turns it 90° clockwise, which FFmpeg writes as -90.
+ffmpeg -display_rotation:v:0 -90 -i plain.mp4 -c copy -fflags +bitexact rotate-90-16x8.mp4
+rm plain.mp4
+ffmpeg -f lavfi -i "color=gray:s=8200x8:r=1:d=1,format=yuv420p" -c:v libvpx -b:v 10k \
+    -fflags +bitexact wide-8200x8.webm
+head -c 300 rgb-16x8.webm > truncated.webm
+# Half a second of silence, without video.
+ffmpeg -f lavfi -i "anullsrc=r=48000:cl=mono" -t 0.5 -c:a libopus -b:a 6k -fflags +bitexact \
+    audio-only.webm
+```
