@@ -7,13 +7,14 @@ use std::{
 
 use eyre::{Result, WrapErr};
 
-use crate::{folder::compare_names, is_supported_image, platform};
+use crate::{folder::compare_names, is_supported_image, is_supported_video, platform};
 
-/// Folders are sorted before images.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     Folder,
     Image,
+    /// Only with the `video` feature.
+    Video,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,9 +47,9 @@ pub struct Sort {
     pub order: SortOrder,
 }
 
-/// Lists the folders and supported images in `dir`, in no particular order.
-/// Hidden entries, whose names start with a dot, are left out unless
-/// `show_hidden` is set.
+/// Lists the folders, supported images and supported videos in `dir`, in no
+/// particular order. Hidden entries, whose names start with a dot, are left
+/// out unless `show_hidden` is set.
 ///
 /// # Errors
 ///
@@ -72,8 +73,12 @@ fn list_entries_inner(dir: &Path, show_hidden: bool) -> Result<Vec<Entry>> {
         };
         let kind = if metadata.is_dir() {
             EntryKind::Folder
-        } else if metadata.is_file() && is_supported_image(&path) {
+        } else if !metadata.is_file() {
+            continue;
+        } else if is_supported_image(&path) {
             EntryKind::Image
+        } else if is_supported_video(&path) {
+            EntryKind::Video
         } else {
             continue;
         };
@@ -86,8 +91,11 @@ fn list_entries_inner(dir: &Path, show_hidden: bool) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-/// Sorts `entries` by `sort`, with folders first in either order.
+/// Sorts `entries` by `sort`, with folders first in either order. Images and
+/// videos are sorted together.
 pub fn sort_entries(entries: &mut [Entry], sort: Sort) {
+    // Folders, then files.
+    let group = |entry: &Entry| entry.kind != EntryKind::Folder;
     entries.sort_by(|a, b| {
         let order = match sort.key {
             SortKey::Name => compare_names(&a.path, &b.path),
@@ -100,7 +108,7 @@ pub fn sort_entries(entries: &mut [Entry], sort: Sort) {
             SortOrder::Ascending => order,
             SortOrder::Descending => order.reverse(),
         };
-        a.kind.cmp(&b.kind).then(order)
+        group(a).cmp(&group(b)).then(order)
     });
 }
 
@@ -161,6 +169,28 @@ mod tests {
     }
 
     #[test]
+    fn list_entries_includes_videos_only_with_their_feature() {
+        let dir = TempDir::with_files("explorer-video", &["a.png", "b.mp4", "c.WebM", "d.txt"]);
+        fs::create_dir(dir.path().join("e.mkv")).unwrap();
+        let mut entries = list_entries(dir.path(), false).unwrap();
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let kinds: Vec<_> = names(&entries)
+            .into_iter()
+            .zip(entries.iter().map(|entry| entry.kind))
+            .collect();
+        let mut expected = vec![("a.png", EntryKind::Image)];
+        if cfg!(feature = "video") {
+            expected.extend([("b.mp4", EntryKind::Video), ("c.WebM", EntryKind::Video)]);
+        }
+        expected.push(("e.mkv", EntryKind::Folder));
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(name, kind)| (name.to_owned(), kind))
+            .collect();
+        assert_eq!(kinds, expected);
+    }
+
+    #[test]
     fn list_entries_skips_hidden_entries() {
         let dir = TempDir::with_files("explorer-hidden", &[".hidden.png", "shown.png"]);
         fs::create_dir(dir.path().join(".git")).unwrap();
@@ -210,6 +240,44 @@ mod tests {
         assert_eq!(
             sorted(entries, SortKey::Modified, SortOrder::Descending),
             ["new", "old", "new.png", "old.png"]
+        );
+    }
+
+    #[test]
+    fn sort_by_name_mixes_images_and_videos() {
+        let entries = vec![
+            entry("c.mp4", EntryKind::Video, None),
+            entry("b.png", EntryKind::Image, None),
+            entry("z", EntryKind::Folder, None),
+            entry("a.webm", EntryKind::Video, None),
+            entry("D.jxl", EntryKind::Image, None),
+        ];
+        assert_eq!(
+            sorted(entries.clone(), SortKey::Name, SortOrder::Ascending),
+            ["z", "a.webm", "b.png", "c.mp4", "D.jxl"]
+        );
+        assert_eq!(
+            sorted(entries, SortKey::Name, SortOrder::Descending),
+            ["z", "D.jxl", "c.mp4", "b.png", "a.webm"]
+        );
+    }
+
+    #[test]
+    fn sort_by_modified_mixes_images_and_videos() {
+        let entries = vec![
+            entry("old.mp4", EntryKind::Video, Some(10)),
+            entry("new.png", EntryKind::Image, Some(40)),
+            entry("folder", EntryKind::Folder, Some(50)),
+            entry("newer.mkv", EntryKind::Video, Some(30)),
+            entry("older.png", EntryKind::Image, Some(20)),
+        ];
+        assert_eq!(
+            sorted(entries.clone(), SortKey::Modified, SortOrder::Ascending),
+            ["folder", "old.mp4", "older.png", "newer.mkv", "new.png"]
+        );
+        assert_eq!(
+            sorted(entries, SortKey::Modified, SortOrder::Descending),
+            ["folder", "new.png", "newer.mkv", "older.png", "old.mp4"]
         );
     }
 

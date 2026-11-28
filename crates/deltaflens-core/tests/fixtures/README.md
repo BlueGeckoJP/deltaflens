@@ -367,8 +367,10 @@ red, green and blue for a second each, with a keyframe only at the start and
 a silent Opus track. `av-16x8.webm` is VP8 and Opus, two seconds of gray
 with a 440 Hz tone at half the full scale. `rotate-90-16x8.mp4` is H.264, red
 on the left and blue on the right, to be shown turned 90° clockwise, without
-audio. `wide-8200x8.webm` is wider than a texture. `truncated.webm` is cut
-short, and `audio-only.webm` has no video:
+audio. `keyframes-16x8.webm` is VP8 without audio, 16 x 8 at 10 frames per
+second, red for 0.2 seconds then blue until 4 seconds, with a keyframe every
+0.2 seconds. `wide-8200x8.webm` is wider than a texture. `truncated.webm` is
+cut short, and `audio-only.webm` has no video:
 
 ```sh
 ffmpeg -f lavfi -i "color=red:s=16x8:r=10:d=1,format=yuv420p" \
@@ -387,6 +389,10 @@ ffmpeg -f lavfi -i "color=red:s=8x8:r=10:d=1[l];color=blue:s=8x8:r=10:d=1[r];[l]
 # The display matrix turns it 90° clockwise, which FFmpeg writes as -90.
 ffmpeg -display_rotation:v:0 -90 -i plain.mp4 -c copy -fflags +bitexact rotate-90-16x8.mp4
 rm plain.mp4
+ffmpeg -f lavfi -i "color=red:s=16x8:r=10:d=0.2,format=yuv420p" \
+    -f lavfi -i "color=blue:s=16x8:r=10:d=3.8,format=yuv420p" \
+    -filter_complex "[0][1]concat=n=2:v=1:a=0[v]" -map "[v]" \
+    -c:v libvpx -b:v 20k -g 2 -auto-alt-ref 0 -fflags +bitexact keyframes-16x8.webm
 ffmpeg -f lavfi -i "color=gray:s=8200x8:r=1:d=1,format=yuv420p" -c:v libvpx -b:v 10k \
     -fflags +bitexact wide-8200x8.webm
 head -c 300 rgb-16x8.webm > truncated.webm

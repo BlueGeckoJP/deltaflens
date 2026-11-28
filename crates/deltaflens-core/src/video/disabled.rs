@@ -1,11 +1,25 @@
-//! The player without the `video` feature, which opens nothing. It has the
-//! items of `player`, so that the UI is the same either way.
+//! The player and the frames of thumbnails without the `video` feature, which
+//! open nothing. It has the items of `player` and `thumbnail`, so that the UI
+//! is the same either way.
 
 use std::{convert::Infallible, path::Path, time::Duration};
 
 use eyre::{Result, bail};
 
 use super::{VideoEvent, VideoStart};
+use crate::DecodedImage;
+
+/// Fails, as deltaflens is built without the `video` feature.
+///
+/// # Errors
+///
+/// Always.
+pub(crate) fn thumbnail_frame(path: &Path) -> Result<DecodedImage> {
+    bail!(
+        "failed to make a thumbnail of {}: deltaflens is built without videos",
+        path.display()
+    )
+}
 
 /// Never made, as [`open`](Self::open) always fails.
 pub struct VideoPlayer {

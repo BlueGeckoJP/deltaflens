@@ -1,7 +1,7 @@
 //! Videos: which files are videos, the state of playing one, and how its time
-//! is shown and sought in. The player itself needs the `video` feature;
-//! without it, `disabled` stands in with the same items, no file is a video,
-//! and [`VideoPlayer::open`] fails.
+//! is shown and sought in. The player and the frames of thumbnails need the
+//! `video` feature; without it, `disabled` stands in with the same items, no
+//! file is a video, and [`VideoPlayer::open`] and `thumbnail_frame` fail.
 
 #[cfg(not(feature = "video"))]
 mod disabled;
@@ -10,13 +10,19 @@ mod player;
 // Pure, so tested without the feature too.
 #[cfg(any(feature = "video", test))]
 mod sequencer;
+#[cfg(feature = "video")]
+mod thumbnail;
 
 use std::{path::Path, time::Duration};
 
 #[cfg(not(feature = "video"))]
 pub use self::disabled::VideoPlayer;
+#[cfg(not(feature = "video"))]
+pub(crate) use self::disabled::thumbnail_frame;
 #[cfg(feature = "video")]
 pub use self::player::VideoPlayer;
+#[cfg(feature = "video")]
+pub(crate) use self::thumbnail::thumbnail_frame;
 use crate::{
     DEFAULT_PLAYBACK_SPEED, DecodedImage, PlaybackStatus, is_supported_image,
     playback::{PLAYBACK_SPEED_RANGE, faster_preset, slower_preset},

@@ -33,16 +33,19 @@ use super::{
 };
 use crate::DecodedImage;
 
-/// The video sink of `playbin3`. `videoconvert` and `videoscale` convert the
-/// frame to BGRA with square pixels before `videoflip` turns it upright, since
-/// `videoflip` does not take some 10-bit hardware decoder formats such as
-/// `P010_10LE`. `appsink` shows each frame when it is due, sends `QoS` events
-/// upstream so high-speed playback drops late frames instead of falling behind,
-/// and drops frames rather than keep the pipeline waiting while the UI is busy.
-const VIDEO_SINK: &str = "videoconvert ! videoscale \
+/// What the video sinks do to the frames before their `appsink`. `videoconvert`
+/// and `videoscale` convert the frame to BGRA with square pixels before
+/// `videoflip` turns it upright, since `videoflip` does not take some 10-bit
+/// hardware decoder formats such as `P010_10LE`.
+const CONVERT: &str = "videoconvert ! videoscale \
     ! capsfilter caps=\"video/x-raw,format=BGRA,pixel-aspect-ratio=1/1\" \
-    ! videoflip video-direction=auto \
-    ! appsink name=sink sync=true qos=true max-buffers=2 drop=true";
+    ! videoflip video-direction=auto";
+
+/// The properties of the `appsink` of the player. It shows each frame when it
+/// is due, sends `QoS` events upstream so high-speed playback drops late frames
+/// instead of falling behind, and drops frames rather than keep the pipeline
+/// waiting while the UI is busy.
+const APPSINK: &str = "sync=true qos=true max-buffers=2 drop=true";
 
 /// Video and audio, without subtitles or deinterlacing. The volume is changed
 /// by an element of `playbin3` rather than by the audio sink, which may have
@@ -57,12 +60,24 @@ const BUS_TIMEOUT: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 const STOP_MESSAGE: &str = "deltaflens-stop";
 
 /// Initializes `GStreamer`, once.
-fn init() -> Result<()> {
+pub(super) fn init() -> Result<()> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     match INIT.get_or_init(|| gst::init().map_err(|error| error.to_string())) {
         Ok(()) => Ok(()),
         Err(error) => Err(eyre!("failed to initialize GStreamer: {error}")),
     }
+}
+
+/// A video sink for `playbin3` that gives the frames to its `appsink`, which
+/// has `properties`, upright and in BGRA with square pixels.
+pub(super) fn video_sink(properties: &str) -> Result<(gst::Bin, AppSink)> {
+    let description = format!("{CONVERT} ! appsink name=sink {properties}");
+    let bin = gst::parse::bin_from_description(&description, true)?;
+    let sink = bin
+        .by_name("sink")
+        .and_then(|sink| sink.downcast::<AppSink>().ok())
+        .ok_or_eyre("the video sink has no appsink")?;
+    Ok((bin, sink))
 }
 
 /// `scaletempo`, which keeps the pitch of the audio at other speeds. Without
@@ -131,11 +146,7 @@ impl VideoPlayer {
         init()?;
         // A URI of a relative path is not a file.
         let uri = gst::glib::filename_to_uri(std::path::absolute(path)?, None)?;
-        let video_sink = gst::parse::bin_from_description(VIDEO_SINK, true)?;
-        let sink = video_sink
-            .by_name("sink")
-            .and_then(|sink| sink.downcast::<AppSink>().ok())
-            .ok_or_eyre("the video sink has no appsink")?;
+        let (video_sink, sink) = video_sink(APPSINK)?;
         let builder = gst::ElementFactory::make("playbin3")
             .property("uri", uri.as_str())
             .property("video-sink", &video_sink)
@@ -427,8 +438,8 @@ fn deliver(
 }
 
 /// Copies the BGRA pixels of `sample` without the padding at the ends of its
-/// rows.
-fn copy_frame(sample: &gst::Sample, max_size: u32) -> Result<VideoFrame> {
+/// rows. Fails if the frame is larger than `max_size` on either side.
+pub(super) fn copy_frame(sample: &gst::Sample, max_size: u32) -> Result<VideoFrame> {
     let caps = sample.caps().ok_or_eyre("the frame has no format")?;
     let info = VideoInfo::from_caps(caps)?;
     if info.format() != VideoFormat::Bgra {

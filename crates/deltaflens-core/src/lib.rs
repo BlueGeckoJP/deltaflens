@@ -34,7 +34,7 @@ pub use decode::{
 };
 pub use downscale::{downscale, downscaled_size};
 pub use explorer::{Entry, EntryKind, Sort, SortKey, SortOrder, list_entries, sort_entries};
-pub use folder::{Direction, list_images, neighbor_image, prefetch_images};
+pub use folder::{Direction, list_media, neighbor_media, prefetch_images};
 pub use history::History;
 pub use id::{PaneId, TabId};
 pub use layout::{Axis, DropZone, Layout, Side, drop_zone};
