@@ -392,7 +392,8 @@ rm plain.mp4
 ffmpeg -f lavfi -i "color=red:s=16x8:r=10:d=0.2,format=yuv420p" \
     -f lavfi -i "color=blue:s=16x8:r=10:d=3.8,format=yuv420p" \
     -filter_complex "[0][1]concat=n=2:v=1:a=0[v]" -map "[v]" \
-    -c:v libvpx -b:v 20k -g 2 -auto-alt-ref 0 -fflags +bitexact keyframes-16x8.webm
+    -c:v libvpx -b:v 20k -g 2 -auto-alt-ref 0 -cluster_time_limit 150 \
+    -fflags +bitexact keyframes-16x8.webm
 ffmpeg -f lavfi -i "color=gray:s=8200x8:r=1:d=1,format=yuv420p" -c:v libvpx -b:v 10k \
     -fflags +bitexact wide-8200x8.webm
 head -c 300 rgb-16x8.webm > truncated.webm
