@@ -47,6 +47,11 @@ pub struct Theme {
     /// Stands in for a thumbnail until it is ready.
     pub placeholder: Rgba,
     pub placeholder_border: Rgba,
+    /// The play button over the thumbnails of videos: its circle, ring, and
+    /// play icon.
+    pub video_badge: Rgba,
+    pub video_badge_border: Rgba,
+    pub video_badge_icon: Rgba,
     /// The close button of the window under the mouse, and its icon.
     pub close_hover: Rgba,
     pub close_icon: Rgba,
@@ -82,6 +87,9 @@ impl Theme {
             folder: rgb(0xc8_a0_4a),
             placeholder: rgb(0x26_26_26),
             placeholder_border: rgb(0x50_50_50),
+            video_badge: rgba(0x10_10_12_85),
+            video_badge_border: rgba(0xff_ff_ff_c7),
+            video_badge_icon: rgb(0xff_ff_ff),
             close_hover: rgb(0xc4_2b_1c),
             close_icon: rgb(0xf0_f0_f0),
             shadow: Hsla {
@@ -118,6 +126,10 @@ impl Theme {
             folder: rgb(0xd8_a9_3a),
             placeholder: rgb(0xec_ec_ec),
             placeholder_border: rgb(0xc0_c0_c0),
+            // As dark as in the dark theme, as it is over the thumbnail.
+            video_badge: rgba(0x10_10_12_85),
+            video_badge_border: rgba(0xff_ff_ff_c7),
+            video_badge_icon: rgb(0xff_ff_ff),
             close_hover: rgb(0xc4_2b_1c),
             close_icon: rgb(0xff_ff_ff),
             shadow: Hsla {

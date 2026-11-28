@@ -7,9 +7,10 @@ use deltaflens_core::{
     Entry, EntryKind, History, Sort, SortKey, SortOrder, list_entries, sort_entries,
 };
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, MouseButton, MouseDownEvent,
-    NavigationDirection, ObjectFit, Pixels, Point, Rgba, ScrollStrategy, SharedString, Task,
-    UniformListScrollHandle, Window, container_query, div, img, prelude::*, px, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, EventEmitter, MouseButton,
+    MouseDownEvent, NavigationDirection, ObjectFit, Pixels, Point, Rgba, ScrollStrategy,
+    SharedString, Task, UniformListScrollHandle, Window, canvas, container_query, div, img,
+    prelude::*, px, size, uniform_list,
 };
 
 use crate::{
@@ -18,6 +19,7 @@ use crate::{
     settings::SettingsStore,
     theme::{Theme, theme},
     thumbnails::{ThumbnailKey, Thumbnails},
+    viewer::paint_play_icon,
     workspace_view::{GoBack, GoForward, GoUp, NewTab, anchor_icon},
 };
 
@@ -27,13 +29,27 @@ const CELL_EXTRA_WIDTH: f32 = 24.;
 const CELL_EXTRA_HEIGHT: f32 = 40.;
 /// The space between the grid and the edges of the explorer.
 const GRID_PADDING: f32 = 8.;
+/// How much of the side of an icon the placeholder of a thumbnail takes.
+const PLACEHOLDER_SCALE: f32 = 0.75;
+/// The diameter of the play button centered over a video thumbnail, as a
+/// fraction of the shorter side of the thumbnail, clamped between the smallest
+/// and largest sizes.
+const VIDEO_BADGE_SCALE: f32 = 0.36;
+const VIDEO_BADGE_DIAMETER: (f32, f32) = (22., 44.);
 
-/// An image being dragged from the explorer, to open it in a pane.
+/// The text shown for a folder with nothing to show.
+const EMPTY_FOLDER: &str = if cfg!(feature = "video") {
+    "No folders, images or videos"
+} else {
+    "No folders or images"
+};
+
+/// An image or a video being dragged from the explorer, to open it in a pane.
 pub struct DraggedImage {
     pub path: PathBuf,
 }
 
-/// The name of the dragged image, following the mouse.
+/// The name of the dragged image or video, following the mouse.
 struct DraggedImagePreview {
     name: SharedString,
 }
@@ -55,13 +71,14 @@ impl Render for DraggedImagePreview {
 pub enum ExplorerEvent {
     /// The explorer moved to another folder.
     Navigated(PathBuf),
-    /// An image was double-clicked.
+    /// An image or a video was double-clicked.
     OpenImage(PathBuf),
     /// The mark of the destination of new tabs was clicked.
     DestinationMarkClicked,
 }
 
-/// Shows the folders and images of a folder as a grid, like a file manager.
+/// Shows the folders, images and videos of a folder as a grid, like a file
+/// manager.
 pub struct Explorer {
     history: History,
     sort: Sort,
@@ -211,7 +228,9 @@ impl Explorer {
         };
         match entry.kind {
             EntryKind::Folder => self.navigate(entry.path.clone(), cx),
-            EntryKind::Image => cx.emit(ExplorerEvent::OpenImage(entry.path.clone())),
+            EntryKind::Image | EntryKind::Video => {
+                cx.emit(ExplorerEvent::OpenImage(entry.path.clone()));
+            }
         }
     }
 
@@ -460,7 +479,7 @@ impl Explorer {
         } else if self.load_task.is_some() {
             None
         } else if self.entries.is_empty() {
-            Some("No folders or images".into())
+            Some(EMPTY_FOLDER.into())
         } else {
             return self.render_entries(cx);
         };
@@ -537,22 +556,21 @@ impl Explorer {
         let theme = theme(cx);
         let icon = match entry.kind {
             EntryKind::Folder => folder_icon(icon_size, theme.folder, true).into_any_element(),
-            EntryKind::Image => {
-                let key = ThumbnailKey {
-                    path: entry.path.clone(),
-                    modified: entry.modified,
-                    size: thumbnail_size,
-                };
-                match self
-                    .thumbnails
-                    .update(cx, |thumbnails, cx| thumbnails.get(&key, cx))
-                {
-                    Some(image) => img(image)
-                        .size_full()
-                        .object_fit(ObjectFit::Contain)
-                        .into_any_element(),
-                    None => image_placeholder(&entry.path, icon_size, &theme).into_any_element(),
-                }
+            EntryKind::Image => self
+                .render_thumbnail(entry, icon_size, thumbnail_size, &theme, cx)
+                .0
+                .into_any_element(),
+            EntryKind::Video => {
+                let (thumbnail, shown) =
+                    self.render_thumbnail(entry, icon_size, thumbnail_size, &theme, cx);
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .w(px(shown.0))
+                    .h(px(shown.1))
+                    .child(thumbnail)
+                    .child(video_badge(shown, &theme))
+                    .into_any_element()
             }
         };
         div()
@@ -594,7 +612,7 @@ impl Explorer {
                     this.open_entry(index, cx);
                 }
             }))
-            .when(entry.kind == EntryKind::Image, |this| {
+            .when(entry.kind != EntryKind::Folder, |this| {
                 let dragged = DraggedImage {
                     path: entry.path.clone(),
                 };
@@ -613,6 +631,41 @@ impl Explorer {
                     this.show_entry_menu(&path, kind, event.position, cx);
                 })
             })
+    }
+
+    /// The thumbnail of the image or video of `entry` in an icon of
+    /// `icon_size`, or a placeholder until it is ready, with the width and
+    /// height it is shown at.
+    fn render_thumbnail(
+        &self,
+        entry: &Entry,
+        icon_size: f32,
+        thumbnail_size: u32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, (f32, f32)) {
+        let key = ThumbnailKey {
+            path: entry.path.clone(),
+            modified: entry.modified,
+            size: thumbnail_size,
+        };
+        let Some(image) = self
+            .thumbnails
+            .update(cx, |thumbnails, cx| thumbnails.get(&key, cx))
+        else {
+            let side = icon_size * PLACEHOLDER_SCALE;
+            let label = (entry.kind != EntryKind::Video).then_some(entry.path.as_path());
+            let placeholder = image_placeholder(label, side, theme).into_any_element();
+            return (placeholder, (side, side));
+        };
+        // As `img` places it.
+        let icon = Bounds::new(Point::default(), size(px(icon_size), px(icon_size)));
+        let shown = ObjectFit::Contain.get_bounds(icon, image.size(0)).size;
+        let thumbnail = img(image)
+            .size_full()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element();
+        (thumbnail, (shown.width.into(), shown.height.into()))
     }
 }
 
@@ -732,24 +785,63 @@ pub(crate) fn folder_icon(size: f32, color: Rgba, rounded: bool) -> impl IntoEle
         )
 }
 
-/// Stands in for the thumbnail until it is ready, or if the image cannot be
-/// decoded: the extension of the image in a frame, for an icon of `size`.
-fn image_placeholder(path: &Path, size: f32, theme: &Theme) -> impl IntoElement {
-    let extension = path
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_uppercase();
+/// Stands in for the thumbnail until it is ready, or if the file cannot be
+/// decoded: a frame of `size`, showing the extension of `path` when given.
+fn image_placeholder(path: Option<&Path>, size: f32, theme: &Theme) -> impl IntoElement {
+    let extension = path.map(|path| {
+        path.extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_uppercase()
+    });
     div()
         .flex()
         .items_center()
         .justify_center()
-        .size(px(size * 0.75))
+        .size(px(size))
         .rounded_md()
         .border_1()
         .border_color(theme.placeholder_border)
         .bg(theme.placeholder)
         .text_xs()
         .text_color(theme.text_muted)
-        .child(extension)
+        .children(extension)
+}
+
+/// Marks the thumbnail of a video, or its placeholder, of `shown` size: a
+/// frosted play circle centered over the thumbnail.
+fn video_badge(shown: (f32, f32), theme: &Theme) -> impl IntoElement {
+    let (min, max) = VIDEO_BADGE_DIAMETER;
+    // Even pixel sizes keep the circle, border, and centered icon crisp.
+    let diameter = ((shown.0.min(shown.1) * VIDEO_BADGE_SCALE).clamp(min, max) / 2.).round() * 2.;
+    let play_size = ((diameter * 0.46) / 2.).round() * 2.;
+    let icon_color = theme.video_badge_icon;
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(diameter))
+                .rounded_full()
+                .bg(theme.video_badge)
+                .border_1()
+                .border_color(theme.video_badge_border)
+                .shadow_md()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            paint_play_icon(false, icon_color, bounds, window);
+                        },
+                    )
+                    .flex_shrink_0()
+                    .size(px(play_size)),
+                ),
+        )
 }

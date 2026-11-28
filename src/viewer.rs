@@ -6,8 +6,8 @@ use std::{
 
 use deltaflens_core::{
     DEFAULT_PLAYBACK_SPEED, Direction, PlaybackState, Rect, SeekDirection, VOLUME_STEP,
-    ViewTransform, downscaled_size, format_position, format_speed, is_supported_video, list_images,
-    neighbor_image, parse_speed, position_at, position_fraction, prefetch_images, visible_tiles,
+    ViewTransform, downscaled_size, format_position, format_speed, is_supported_video, list_media,
+    neighbor_media, parse_speed, position_at, position_fraction, prefetch_images, visible_tiles,
     volume_at,
 };
 use gpui::{
@@ -193,7 +193,8 @@ struct Video {
 
 struct Folder {
     dir: PathBuf,
-    images: Vec<PathBuf>,
+    /// Its images and videos, which `←` and `→` go through.
+    media: Vec<PathBuf>,
 }
 
 impl Viewer {
@@ -366,8 +367,9 @@ impl Viewer {
                 .into_iter()
                 .flatten()
                 .collect(),
-                prefetch: self.folder_images().map_or_default(|images| {
-                    prefetch_images(images, &self.key.path, self.direction, PREFETCH_COUNT)
+                // Videos are passed over.
+                prefetch: self.folder_media().map_or_default(|media| {
+                    prefetch_images(media, &self.key.path, self.direction, PREFETCH_COUNT)
                         .into_iter()
                         .map(|path| ImageKey::new(path.to_path_buf()))
                         .collect()
@@ -476,8 +478,8 @@ impl Viewer {
         smaller.then(|| key.downscaled(size))
     }
 
-    /// Lists the folder of the current image in the background, unless it is
-    /// already listed or being listed.
+    /// Lists the images and videos in the folder of the current file in the
+    /// background, unless it is already listed or being listed.
     fn list_folder(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = self.key.path.parent() else {
             return;
@@ -498,14 +500,14 @@ impl Viewer {
                 let result = cx
                     .background_spawn({
                         let dir = dir.clone();
-                        async move { list_images(&dir, show_hidden) }
+                        async move { list_media(&dir, show_hidden) }
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.folder_task = None;
                     match result {
-                        Ok(images) => {
-                            this.folder = Some(Folder { dir, images });
+                        Ok(media) => {
+                            this.folder = Some(Folder { dir, media });
                             this.request(cx);
                         }
                         Err(error) => tracing::warn!("{error:#}"),
@@ -516,18 +518,19 @@ impl Viewer {
         self.folder_task = Some((dir, task));
     }
 
-    /// The image next to the current one in its folder, once the folder is
-    /// listed.
+    /// The image or video next to the current one in its folder, once the
+    /// folder is listed.
     pub fn neighbor(&self, direction: Direction) -> Option<PathBuf> {
-        neighbor_image(self.folder_images()?, &self.key.path, direction).map(Path::to_path_buf)
+        neighbor_media(self.folder_media()?, &self.key.path, direction).map(Path::to_path_buf)
     }
 
-    /// The images in the folder of the current image, once it is listed.
-    fn folder_images(&self) -> Option<&[PathBuf]> {
+    /// The images and videos in the folder of the current file, once it is
+    /// listed.
+    fn folder_media(&self) -> Option<&[PathBuf]> {
         self.folder
             .as_ref()
             .filter(|folder| Some(folder.dir.as_path()) == self.key.path.parent())
-            .map(|folder| folder.images.as_slice())
+            .map(|folder| folder.media.as_slice())
     }
 
     fn show(&mut self, image: Arc<Picture>, cx: &mut Context<Self>) {
@@ -1685,10 +1688,16 @@ fn speed_button(
         .child(label)
 }
 
-/// Draws a pause icon if `playing`, or else a play icon, in the 12 × 12
-/// `bounds`.
-fn paint_play_icon(playing: bool, color: Rgba, bounds: Bounds<Pixels>, window: &mut Window) {
-    let at = |(x, y): (f32, f32)| bounds.origin + point(px(x), px(y));
+/// Draws a pause icon if `playing`, or else a play icon, in the square
+/// `bounds`, scaled from 12 × 12.
+pub(crate) fn paint_play_icon(
+    playing: bool,
+    color: Rgba,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let scale = bounds.size.width / PLAY_ICON_SIZE;
+    let at = |(x, y): (f32, f32)| bounds.origin + point(px(x * scale), px(y * scale));
     if playing {
         for [left, top, right, bottom] in PAUSE_BARS {
             let bar = Bounds::from_corners(at((left, top)), at((right, bottom)));

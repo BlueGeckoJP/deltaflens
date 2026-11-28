@@ -640,7 +640,8 @@ impl WorkspaceView {
         self.move_in_folder(Direction::Next, cx);
     }
 
-    /// Shows the previous or next image of the folder in the active tab.
+    /// Shows the previous or next image or video of the folder in the active
+    /// tab.
     fn move_in_folder(&mut self, direction: Direction, cx: &mut Context<Self>) {
         let Some(tab_id) = self.active_tab().map(Tab::id) else {
             return;
