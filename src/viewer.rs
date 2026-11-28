@@ -5,9 +5,10 @@ use std::{
 };
 
 use deltaflens_core::{
-    DEFAULT_PLAYBACK_SPEED, Direction, PlaybackState, Rect, SeekDirection, ViewTransform,
-    downscaled_size, format_position, format_speed, is_supported_video, list_images,
+    DEFAULT_PLAYBACK_SPEED, Direction, PlaybackState, Rect, SeekDirection, VOLUME_STEP,
+    ViewTransform, downscaled_size, format_position, format_speed, is_supported_video, list_images,
     neighbor_image, parse_speed, position_at, position_fraction, prefetch_images, visible_tiles,
+    volume_at,
 };
 use gpui::{
     App, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Entity, FontFeatures,
@@ -31,9 +32,9 @@ use crate::{
 /// How much one wheel notch zooms.
 const ZOOM_STEP: f32 = 1.2;
 /// gpui on Linux reports one wheel notch as 3 lines.
-const LINES_PER_ZOOM_STEP: f32 = 3.0;
+const LINES_PER_NOTCH: f32 = 3.0;
 /// How many pixels of precise (touchpad) scrolling count as one wheel notch.
-const PIXELS_PER_ZOOM_STEP: f32 = 50.0;
+const PIXELS_PER_NOTCH: f32 = 50.0;
 /// How many images on each side of the current one to decode ahead of time.
 const PREFETCH_COUNT: usize = 2;
 /// How long the scale must stay the same before a downscaled image is made
@@ -66,6 +67,28 @@ const SPEED_INPUT_WIDTH: Pixels = px(56.);
 const SPEED_BUTTON_SIZE: Pixels = px(20.);
 /// The height of the button that turns looping a video on and off.
 const LOOP_BUTTON_HEIGHT: Pixels = px(20.);
+/// The width of the volume slider of a video.
+const VOLUME_SLIDER_WIDTH: Pixels = px(64.);
+/// The body and cone of a speaker on a 12 × 12 grid.
+const SPEAKER: [(f32, f32); 6] = [
+    (1., 4.5),
+    (3.5, 4.5),
+    (6.5, 1.5),
+    (6.5, 10.5),
+    (3.5, 7.5),
+    (1., 7.5),
+];
+/// The sound waves beside the speaker on a 12 × 12 grid, the smaller first,
+/// as start, control point and end of a curve.
+const SOUND_WAVES: [[(f32, f32); 3]; 2] = [
+    [(8.25, 4.), (11., 6.), (8.25, 8.)],
+    [(9.5, 2.), (12.5, 6.), (9.5, 10.)],
+];
+/// The cross beside a speaker that makes no sound on a 12 × 12 grid, as two
+/// lines.
+const SILENT_CROSS: [[(f32, f32); 2]; 2] = [[(8.5, 4.5), (11.5, 7.5)], [(11.5, 4.5), (8.5, 7.5)]];
+/// The width of the lines of the waves and the cross.
+const ICON_LINE_WIDTH: Pixels = px(1.2);
 
 /// Shows one image, fitted to the viewer or zoomed and panned by the user.
 pub struct Viewer {
@@ -129,6 +152,9 @@ pub struct Viewer {
     /// The bounds of the seek bar in the last frame, to tell the frame under
     /// the mouse.
     seek_bar: Option<Bounds<Pixels>>,
+    /// The bounds of the volume slider of a video in the last frame, to tell
+    /// the volume under the mouse.
+    volume_slider: Option<Bounds<Pixels>>,
     /// Shows the playback speed and changes it when one is entered.
     speed_input: Entity<TextInput>,
     /// The speed `speed_input` was last set to show, to show it again once it
@@ -142,6 +168,8 @@ enum Drag {
     Pan(gpui::Point<Pixels>),
     /// Dragging the seek bar of an animation or a video.
     Scrub,
+    /// Dragging the volume slider of a video.
+    Volume,
     /// A left press on the animation controls, ignored by the viewer so it
     /// does not pan while still bubbling up to take keyboard focus back from
     /// a text field.
@@ -240,6 +268,7 @@ impl Viewer {
             video: None,
             video_resume: None,
             seek_bar: None,
+            volume_slider: None,
             speed_input,
             shown_speed: DEFAULT_PLAYBACK_SPEED,
         };
@@ -258,7 +287,7 @@ impl Viewer {
             self.resume = None;
             self.video = None;
             self.video_resume = None;
-            self.clear_scrub();
+            self.clear_control_drag();
         }
         self.key = key;
         self.direction = direction;
@@ -585,7 +614,7 @@ impl Viewer {
             .is_some_and(|animation| animation.playback == *playback);
         if let Some(animation) = self.animation.take_if(|_| current) {
             self.still = Some(animation.key);
-            self.clear_scrub();
+            self.clear_control_drag();
             cx.notify();
         }
     }
@@ -593,7 +622,7 @@ impl Viewer {
     /// Stops playing, keeping where the animation is to go on from there.
     /// Dropping the session ends its thread and frees its textures.
     fn suspend_animation(&mut self, cx: &mut Context<Self>) {
-        self.clear_scrub();
+        self.clear_control_drag();
         if let Some(animation) = self.animation.take() {
             self.resume = animation
                 .playback
@@ -666,7 +695,7 @@ impl Viewer {
     /// Stops the pipeline of the video, keeping where it is to go on from
     /// there. Dropping the session stops it and frees its texture.
     fn suspend_video(&mut self, cx: &mut Context<Self>) {
-        self.clear_scrub();
+        self.clear_control_drag();
         if let Some(video) = self.video.take() {
             self.video_resume = video
                 .playback
@@ -693,8 +722,10 @@ impl Viewer {
         }
     }
 
-    fn clear_scrub(&mut self) {
-        if matches!(self.drag, Some(Drag::Scrub)) {
+    /// Ends a drag of the seek bar or the volume slider, whose session is
+    /// gone, as its release would not come.
+    fn clear_control_drag(&mut self) {
+        if matches!(self.drag, Some(Drag::Scrub | Drag::Volume)) {
             self.drag = None;
         }
     }
@@ -753,6 +784,25 @@ impl Viewer {
     /// Turns looping the video on or off.
     fn toggle_looping(&mut self, cx: &mut Context<Self>) {
         self.update_video(cx, VideoPlayback::toggle_looping);
+    }
+
+    /// Mutes or unmutes the video, if the file is one with audio.
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.update_video(cx, VideoPlayback::toggle_mute);
+    }
+
+    /// Turns the volume of the video up a step, if the file is one with
+    /// audio.
+    pub fn volume_up(&mut self, cx: &mut Context<Self>) {
+        self.update_video(cx, |playback, cx| playback.adjust_volume(VOLUME_STEP, cx));
+    }
+
+    /// Turns the volume of the video down a step, if the file is one with
+    /// audio.
+    pub fn volume_down(&mut self, cx: &mut Context<Self>) {
+        self.update_video(cx, |playback, cx| {
+            playback.adjust_volume(-VOLUME_STEP, cx);
+        });
     }
 
     /// The playback speed of the current file: of its session, or where it
@@ -889,12 +939,65 @@ impl Viewer {
         cx.notify();
     }
 
+    /// The volume under `x` on the volume slider.
+    fn volume_under(&self, x: Pixels) -> Option<f64> {
+        let bounds = self.volume_slider?;
+        // The thumb stays within the slider.
+        let start = bounds.left() + SEEK_THUMB_SIZE * 0.5;
+        let length = bounds.size.width - SEEK_THUMB_SIZE;
+        Some(volume_at(x.into(), start.into(), length.into()))
+    }
+
+    /// Starts dragging the volume slider, which moves to the volume under
+    /// the mouse at once.
+    fn on_volume_slider_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(volume) = self.volume_under(event.position.x) else {
+            return;
+        };
+        self.update_video(cx, |playback, cx| playback.set_volume(volume, cx));
+        self.drag = Some(Drag::Volume);
+        cx.notify();
+    }
+
+    fn on_volume_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !matches!(self.drag, Some(Drag::Volume)) {
+            return;
+        }
+        if let Some(volume) = self.volume_under(event.position.x) {
+            self.update_video(cx, |playback, cx| playback.set_volume(volume, cx));
+        }
+    }
+
+    fn on_volume_drag_end(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.drag, Some(Drag::Volume)) {
+            self.drag = None;
+            cx.notify();
+        }
+    }
+
+    /// Turns the volume up or down a step for each wheel notch, rather than
+    /// zooming.
+    fn on_volume_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let notches = wheel_notches(event.delta);
+        if notches != 0.0 {
+            self.update_video(cx, |playback, cx| {
+                playback.adjust_volume(VOLUME_STEP * f64::from(notches), cx);
+            });
+        }
+    }
+
     fn show_error(&mut self, error: SharedString, cx: &mut Context<Self>) {
         self.image = None;
         self.downscaled = None;
         self.animation = None;
         self.video = None;
-        self.clear_scrub();
+        self.clear_control_drag();
         self.error = Some(error);
         self.transform.reset();
         self.placed = None;
@@ -924,10 +1027,7 @@ impl Viewer {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let steps = match event.delta {
-            ScrollDelta::Lines(lines) => lines.y / LINES_PER_ZOOM_STEP,
-            ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / PIXELS_PER_ZOOM_STEP,
-        };
+        let steps = wheel_notches(event.delta);
         let (Some((image, viewport)), Some((bounds, _))) = (self.sizes(cx), self.viewport) else {
             return;
         };
@@ -946,7 +1046,7 @@ impl Viewer {
                 self.drag = None;
                 return;
             }
-            Some(Drag::Scrub) => return,
+            Some(Drag::Scrub | Drag::Volume) => return,
             Some(Drag::Pan(_)) | None => {}
         }
         self.drag = Some(Drag::Pan(event.position));
@@ -1127,7 +1227,7 @@ impl Viewer {
 impl Viewer {
     /// The bar over the bottom of an animation or a video that plays and
     /// pauses it, seeks in it, tells where it is and changes its speed, and
-    /// for a video, whether it starts again at the end.
+    /// for a video, whether it starts again at the end and how loud it is.
     fn render_controls(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         if self.error.is_some() {
             return None;
@@ -1140,9 +1240,10 @@ impl Viewer {
                 state.is_looping(),
                 playback.position(),
                 playback.duration(),
+                playback.has_audio().then(|| state.effective_volume()),
             )
         });
-        let bar = if let Some((playing, looping, position, duration)) = video {
+        let bar = if let Some((playing, looping, position, duration, volume)) = video {
             // The seek bar does nothing until the duration is known.
             let fraction = duration.map(|_| position_fraction(position, duration));
             Self::controls_bar(&theme, cx)
@@ -1151,6 +1252,7 @@ impl Viewer {
                 .child(time_readout(position, duration))
                 .child(self.render_speed(&theme, cx))
                 .child(Self::loop_button(looping, &theme, cx))
+                .child(Self::render_volume(volume, &theme, cx))
         } else {
             let state = self.playback_state(cx)?;
             let (playing, frame, frame_count) = (
@@ -1208,7 +1310,7 @@ impl Viewer {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
-                    if !matches!(this.drag, Some(Drag::Scrub)) {
+                    if !matches!(this.drag, Some(Drag::Scrub | Drag::Volume)) {
                         this.drag = Some(Drag::Controls);
                     }
                 }),
@@ -1355,6 +1457,77 @@ impl Viewer {
             .border_color(theme.menu_border)
             .child(button)
     }
+
+    /// The part of the controls of a video that changes how loud it is: a
+    /// button that mutes and unmutes it, and a slider. `volume` is how loud
+    /// it sounds, or `None` for a video without audio, for which both are
+    /// dimmed and do nothing.
+    fn render_volume(
+        volume: Option<f64>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let hover = theme.element_hover;
+        let (level, icon_color) = match volume {
+            Some(volume) => (volume, theme.text_strong),
+            None => (0.0, theme.text_disabled),
+        };
+        let mute_button = div()
+            .id("mute")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(PLAY_BUTTON_SIZE)
+            .rounded_sm()
+            .when(volume.is_some(), |this| {
+                this.hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mute(cx)))
+            })
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        paint_speaker_icon(level, icon_color, bounds, window);
+                    },
+                )
+                .flex_shrink_0()
+                .size(PLAY_ICON_SIZE),
+            );
+        let view = cx.entity();
+        let slider_theme = *theme;
+        #[expect(clippy::cast_possible_truncation)]
+        let fraction = volume.map(|volume| volume as f32);
+        let slider = div()
+            .flex_shrink_0()
+            .w(VOLUME_SLIDER_WIDTH)
+            .h(SEEK_BAR_HEIGHT)
+            .when(volume.is_some(), |this| {
+                this.on_mouse_down(MouseButton::Left, cx.listener(Self::on_volume_slider_down))
+                    .on_scroll(cx.listener(Self::on_volume_scroll))
+            })
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        view.update(cx, |this, _| this.volume_slider = Some(bounds));
+                    },
+                    move |bounds, (), window, _| {
+                        paint_seek_bar(bounds, fraction, &slider_theme, window);
+                    },
+                )
+                .size_full(),
+            );
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .pl_1()
+            .border_l_1()
+            .border_color(theme.menu_border)
+            .child(mute_button)
+            .child(slider)
+    }
 }
 
 impl Render for Viewer {
@@ -1362,6 +1535,7 @@ impl Render for Viewer {
         let view = cx.entity();
         let dragging = matches!(self.drag, Some(Drag::Pan(_)));
         let scrubbing = matches!(self.drag, Some(Drag::Scrub));
+        let sliding_volume = matches!(self.drag, Some(Drag::Volume));
         let controls = self.render_controls(cx);
         div()
             .size_full()
@@ -1388,6 +1562,14 @@ impl Render for Viewer {
                         }
                         if scrubbing {
                             follow_drag(&view, window, Viewer::on_scrub, Viewer::on_scrub_end);
+                        }
+                        if sliding_volume {
+                            follow_drag(
+                                &view,
+                                window,
+                                Viewer::on_volume_drag,
+                                Viewer::on_volume_drag_end,
+                            );
                         }
                     },
                 )
@@ -1421,8 +1603,8 @@ impl Render for Viewer {
 }
 
 /// Follows the mouse anywhere in the window until the left button is
-/// released, so that panning or dragging the seek bar goes on when the cursor
-/// leaves the viewer.
+/// released, so that panning or dragging the seek bar or the volume slider
+/// goes on when the cursor leaves the viewer.
 fn follow_drag(
     view: &Entity<Viewer>,
     window: &mut Window,
@@ -1527,9 +1709,42 @@ fn paint_play_icon(playing: bool, color: Rgba, bounds: Bounds<Pixels>, window: &
     }
 }
 
-/// Draws a seek bar over `bounds`, with its thumb `fraction` of the way
-/// along, or only its track, dimmed, if it is `None`. The thumb stays within
-/// the bounds.
+/// Draws a speaker in the 12 × 12 `bounds`: with one sound wave if `level`
+/// is below a half, with two if it is louder, or with a cross if it is 0, as
+/// while muted.
+fn paint_speaker_icon(level: f64, color: Rgba, bounds: Bounds<Pixels>, window: &mut Window) {
+    let at = |(x, y): (f32, f32)| bounds.origin + point(px(x), px(y));
+    let mut speaker = PathBuilder::fill();
+    let [first, rest @ ..] = SPEAKER;
+    speaker.move_to(at(first));
+    for corner in rest {
+        speaker.line_to(at(corner));
+    }
+    speaker.close();
+    let mut lines = PathBuilder::stroke(ICON_LINE_WIDTH);
+    if level > 0.0 {
+        let waves = if level < 0.5 { 1 } else { 2 };
+        for [start, control, end] in SOUND_WAVES.into_iter().take(waves) {
+            lines.move_to(at(start));
+            lines.curve_to(at(end), at(control));
+        }
+    } else {
+        for [start, end] in SILENT_CROSS {
+            lines.move_to(at(start));
+            lines.line_to(at(end));
+        }
+    }
+    for path in [speaker, lines] {
+        match path.build() {
+            Ok(path) => window.paint_path(path, color),
+            Err(error) => tracing::error!("failed to draw an icon: {error}"),
+        }
+    }
+}
+
+/// Draws a seek bar or a volume slider over `bounds`, with its thumb
+/// `fraction` of the way along, or only its track, dimmed, if it is `None`.
+/// The thumb stays within the bounds.
 fn paint_seek_bar(
     bounds: Bounds<Pixels>,
     fraction: Option<f32>,
@@ -1624,6 +1839,14 @@ fn paint_tiles(
         paint_image(window, bounds, tile_rect, image, key);
     }
     visible
+}
+
+/// How many wheel notches `delta` scrolls, up being positive.
+fn wheel_notches(delta: ScrollDelta) -> f32 {
+    match delta {
+        ScrollDelta::Lines(lines) => lines.y / LINES_PER_NOTCH,
+        ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / PIXELS_PER_NOTCH,
+    }
 }
 
 /// The size of an image of `size` pixels in logical pixels, so that scale 1.0

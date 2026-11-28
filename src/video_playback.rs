@@ -47,8 +47,8 @@ struct Shown {
 }
 
 /// Plays a video: shows its frames as they come, plays, pauses, seeks and
-/// changes its speed. Dropping the session stops the pipeline and frees the
-/// texture of the frame.
+/// changes its speed and volume. Dropping the session stops the pipeline,
+/// which silences it, and frees the texture of the frame.
 pub struct VideoPlayback {
     path: PathBuf,
     /// `None` once it has failed.
@@ -61,6 +61,9 @@ pub struct VideoPlayback {
     shown: Option<Shown>,
     /// The size of the frames, known once the first comes.
     size: Option<(u32, u32)>,
+    /// Whether it has audio to play, as the player tells. Until it does, the
+    /// volume cannot be changed.
+    has_audio: bool,
     error: Option<SharedString>,
     /// Reads the position while it plays. Dropping it stops that.
     refresh: Option<Task<()>>,
@@ -80,6 +83,8 @@ impl VideoPlayback {
             position,
             speed: state.speed(),
             playing: state.is_playing(),
+            volume: state.volume(),
+            muted: state.is_muted(),
         };
         let (sender, mut receiver) = mpsc::unbounded();
         let opened = VideoPlayer::open(path, &start, MAX_TEXTURE_SIZE, move || {
@@ -109,6 +114,7 @@ impl VideoPlayback {
             duration: None,
             shown: None,
             size: None,
+            has_audio: false,
             error,
             refresh: None,
             _messages: messages,
@@ -138,6 +144,11 @@ impl VideoPlayback {
     /// How long the video is, once it is known.
     pub fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+
+    /// Whether the video has audio to play, once the player tells.
+    pub fn has_audio(&self) -> bool {
+        self.has_audio
     }
 
     /// Why the video cannot be played, if it cannot.
@@ -260,6 +271,40 @@ impl VideoPlayback {
         self.on_speed_changed(before, cx);
     }
 
+    /// Plays at `volume`, within 0 to 1, if it has audio.
+    pub fn set_volume(&mut self, volume: f64, cx: &mut Context<Self>) {
+        if self.has_audio {
+            self.state.set_volume(volume);
+            self.on_volume_changed(cx);
+        }
+    }
+
+    /// Turns the volume up or down by `delta`, within 0 to 1, if it has
+    /// audio.
+    pub fn adjust_volume(&mut self, delta: f64, cx: &mut Context<Self>) {
+        if self.has_audio {
+            self.state.adjust_volume(delta);
+            self.on_volume_changed(cx);
+        }
+    }
+
+    /// Mutes, or unmutes back to the volume before, if it has audio.
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if self.has_audio {
+            self.state.toggle_mute();
+            self.on_volume_changed(cx);
+        }
+    }
+
+    /// Tells the pipeline of the volume and whether it is muted.
+    fn on_volume_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player {
+            player.set_volume(self.state.volume());
+            player.set_muted(self.state.is_muted());
+        }
+        cx.notify();
+    }
+
     /// Tells the pipeline of the speed, if it changed from `before`, as that
     /// takes a seek.
     fn on_speed_changed(&mut self, before: f32, cx: &mut Context<Self>) {
@@ -329,6 +374,7 @@ impl VideoPlayback {
             match event {
                 VideoEvent::Frame(frame) => self.show(frame, cx),
                 VideoEvent::Duration(duration) => self.duration = Some(duration),
+                VideoEvent::HasAudio(has_audio) => self.has_audio = has_audio,
                 VideoEvent::EndOfStream => self.reach_end(cx),
                 VideoEvent::Error(error) => {
                     self.fail(

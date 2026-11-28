@@ -70,6 +70,9 @@ actions!(
         SeekBackward,
         SeekForward,
         StepFrameForward,
+        ToggleMute,
+        VolumeUp,
+        VolumeDown,
     ]
 );
 
@@ -608,6 +611,24 @@ impl WorkspaceView {
     fn step_frame_forward(&mut self, _: &StepFrameForward, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(viewer) = self.active_viewer() {
             viewer.update(cx, Viewer::step_frame);
+        }
+    }
+
+    fn toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.active_viewer() {
+            viewer.update(cx, Viewer::toggle_mute);
+        }
+    }
+
+    fn volume_up(&mut self, _: &VolumeUp, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.active_viewer() {
+            viewer.update(cx, Viewer::volume_up);
+        }
+    }
+
+    fn volume_down(&mut self, _: &VolumeDown, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.active_viewer() {
+            viewer.update(cx, Viewer::volume_down);
         }
     }
 
@@ -2031,6 +2052,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::seek_backward))
             .on_action(cx.listener(Self::seek_forward))
             .on_action(cx.listener(Self::step_frame_forward))
+            .on_action(cx.listener(Self::toggle_mute))
+            .on_action(cx.listener(Self::volume_up))
+            .on_action(cx.listener(Self::volume_down))
             .on_action(cx.listener(Self::previous_image))
             .on_action(cx.listener(Self::next_image))
             .on_action(cx.listener(Self::go_back))

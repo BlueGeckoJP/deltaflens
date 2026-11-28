@@ -32,8 +32,8 @@ use crate::workspace_view::{
     LayoutExplorerAndViewer, LayoutGrid, LayoutSingle, LayoutThreeColumns, LayoutTwoColumns,
     NewTab, NextImage, Open, OpenSettings, PreviousImage, ReopenClosedTab, ResetPlaybackSpeed,
     ResetView, SeekBackward, SeekForward, SplitDown, SplitRight, StepFrameForward, SwapPaneDown,
-    SwapPaneLeft, SwapPaneRight, SwapPaneUp, ToggleDestination, ToggleHorizontalTabs,
-    TogglePlayback, ToggleVerticalTabs, WorkspaceView,
+    SwapPaneLeft, SwapPaneRight, SwapPaneUp, ToggleDestination, ToggleHorizontalTabs, ToggleMute,
+    TogglePlayback, ToggleVerticalTabs, VolumeDown, VolumeUp, WorkspaceView,
 };
 
 actions!(deltaflens, [Quit]);
@@ -165,6 +165,9 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-left", SeekBackward, None),
         KeyBinding::new("shift-right", SeekForward, None),
         KeyBinding::new(".", StepFrameForward, None),
+        KeyBinding::new("m", ToggleMute, None),
+        KeyBinding::new("up", VolumeUp, None),
+        KeyBinding::new("down", VolumeDown, None),
     ];
     bindings.extend(text_input::key_bindings());
     bindings
@@ -337,6 +340,29 @@ mod tests {
     fn period_is_typed_in_text_fields() {
         // So that speeds such as 1.5 can be typed.
         assert!(bound_to(".", &["TextInput"]).is_empty());
+    }
+
+    #[test]
+    fn m_mutes_and_up_and_down_change_the_volume() {
+        let mute = bound_to("m", &[]);
+        assert_eq!(mute.len(), 1);
+        assert!(mute[0].partial_eq(&ToggleMute));
+        let up = bound_to("up", &[]);
+        assert_eq!(up.len(), 1);
+        assert!(up[0].partial_eq(&VolumeUp));
+        let down = bound_to("down", &[]);
+        assert_eq!(down.len(), 1);
+        assert!(down[0].partial_eq(&VolumeDown));
+    }
+
+    #[test]
+    fn m_is_typed_and_up_and_down_do_nothing_in_text_fields() {
+        for keystroke in ["m", "up", "down"] {
+            assert!(
+                bound_to(keystroke, &["TextInput"]).is_empty(),
+                "{keystroke}"
+            );
+        }
     }
 
     #[test]
