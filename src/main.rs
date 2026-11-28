@@ -9,6 +9,7 @@ mod settings_view;
 mod text_input;
 mod theme;
 mod thumbnails;
+mod video_playback;
 mod viewer;
 mod window_frame;
 mod workspace_view;
@@ -30,8 +31,9 @@ use crate::workspace_view::{
     FocusPaneLeft, FocusPaneRight, FocusPaneUp, GoBack, GoForward, GoUp, IncreasePlaybackSpeed,
     LayoutExplorerAndViewer, LayoutGrid, LayoutSingle, LayoutThreeColumns, LayoutTwoColumns,
     NewTab, NextImage, Open, OpenSettings, PreviousImage, ReopenClosedTab, ResetPlaybackSpeed,
-    ResetView, SplitDown, SplitRight, SwapPaneDown, SwapPaneLeft, SwapPaneRight, SwapPaneUp,
-    ToggleDestination, ToggleHorizontalTabs, TogglePlayback, ToggleVerticalTabs, WorkspaceView,
+    ResetView, SeekBackward, SeekForward, SplitDown, SplitRight, StepFrameForward, SwapPaneDown,
+    SwapPaneLeft, SwapPaneRight, SwapPaneUp, ToggleDestination, ToggleHorizontalTabs,
+    TogglePlayback, ToggleVerticalTabs, WorkspaceView,
 };
 
 actions!(deltaflens, [Quit]);
@@ -40,7 +42,7 @@ actions!(deltaflens, [Quit]);
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
-    /// Image or folder to open. Without it, the last session is restored, or
+    /// Image, video or folder to open. Without it, the last session is restored, or
     /// else the working directory is opened. If deltaflens is running, it is
     /// opened there instead.
     #[arg(long, value_name = "PATH")]
@@ -160,6 +162,9 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("[", DecreasePlaybackSpeed, None),
         KeyBinding::new("]", IncreasePlaybackSpeed, None),
         KeyBinding::new("backspace", ResetPlaybackSpeed, None),
+        KeyBinding::new("shift-left", SeekBackward, None),
+        KeyBinding::new("shift-right", SeekForward, None),
+        KeyBinding::new(".", StepFrameForward, None),
     ];
     bindings.extend(text_input::key_bindings());
     bindings
@@ -304,6 +309,34 @@ mod tests {
     fn brackets_are_typed_in_text_fields() {
         assert!(bound_to("[", &["TextInput"]).is_empty());
         assert!(bound_to("]", &["TextInput"]).is_empty());
+    }
+
+    #[test]
+    fn shift_arrows_seek_and_period_steps_a_frame() {
+        let backward = bound_to("shift-left", &[]);
+        assert_eq!(backward.len(), 1);
+        assert!(backward[0].partial_eq(&SeekBackward));
+        let forward = bound_to("shift-right", &[]);
+        assert_eq!(forward.len(), 1);
+        assert!(forward[0].partial_eq(&SeekForward));
+        let step = bound_to(".", &[]);
+        assert_eq!(step.len(), 1);
+        assert!(step[0].partial_eq(&StepFrameForward));
+    }
+
+    #[test]
+    fn shift_arrows_select_in_text_fields() {
+        // The first is the one dispatched.
+        let left = bound_to("shift-left", &["TextInput"]);
+        assert!(left[0].partial_eq(&text_input::SelectLeft));
+        let right = bound_to("shift-right", &["TextInput"]);
+        assert!(right[0].partial_eq(&text_input::SelectRight));
+    }
+
+    #[test]
+    fn period_is_typed_in_text_fields() {
+        // So that speeds such as 1.5 can be typed.
+        assert!(bound_to(".", &["TextInput"]).is_empty());
     }
 
     #[test]

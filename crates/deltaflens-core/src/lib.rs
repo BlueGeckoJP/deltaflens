@@ -22,6 +22,7 @@ mod tab;
 #[cfg(test)]
 mod test_util;
 mod tiles;
+mod video;
 mod view;
 mod workspace;
 
@@ -48,5 +49,10 @@ pub use session::Session;
 pub use settings::{IMAGE_CACHE_MIBS, Settings, THUMBNAIL_SIZES, ThemeChoice, VerticalTabs};
 pub use tab::{Tab, TabContent};
 pub use tiles::{TileRect, cut_tiles, overview_size, tile_rects, visible_tiles};
+pub use video::{
+    SEEK_STEP, SeekDirection, VideoEvent, VideoFrame, VideoPlayer, VideoStart, VideoState,
+    format_position, is_supported_media, is_supported_video, position_at, position_fraction,
+    relative_seek,
+};
 pub use view::{Point, Rect, Size, ViewTransform};
 pub use workspace::{TabGroup, Workspace};

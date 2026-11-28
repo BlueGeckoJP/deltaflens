@@ -47,6 +47,11 @@ toml = "1"
 # Reads and writes the settings file, keeping comments written by hand.
 toml_edit = "0.25"
 tracing = "0.1"
+# Plays videos with the GStreamer of the system, which must be installed where
+# it is built.
+gstreamer = { version = "0.25", optional = true }
+gstreamer-app = { version = "0.25", optional = true }
+gstreamer-video = { version = "0.25", optional = true }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 # For `mallopt`, which glibc offers but the standard library does not.
@@ -55,6 +60,8 @@ libc = "0.2"
 [features]
 # Opens AVIF images with dav1d, which must be installed where it is built.
 avif = ["image/avif-native"]
+# Plays videos with GStreamer, which must be installed where it is built.
+video = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
 
 [lints]
 workspace = true

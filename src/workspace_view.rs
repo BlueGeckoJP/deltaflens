@@ -6,8 +6,8 @@ use std::{
 };
 
 use deltaflens_core::{
-    Axis, Direction, DropZone, Layout, PaneId, Preset, Session, Side, Tab, TabContent, TabId,
-    VerticalTabs, Workspace, drop_zone, platform,
+    Axis, Direction, DropZone, Layout, PaneId, Preset, SeekDirection, Session, Side, Tab,
+    TabContent, TabId, VerticalTabs, Workspace, drop_zone, platform,
 };
 use eyre::{Result, eyre};
 use gpui::{
@@ -67,6 +67,9 @@ actions!(
         DecreasePlaybackSpeed,
         IncreasePlaybackSpeed,
         ResetPlaybackSpeed,
+        SeekBackward,
+        SeekForward,
+        StepFrameForward,
     ]
 );
 
@@ -583,6 +586,28 @@ impl WorkspaceView {
     ) {
         if let Some(viewer) = self.active_viewer() {
             viewer.update(cx, Viewer::reset_speed);
+        }
+    }
+
+    fn seek_backward(&mut self, _: &SeekBackward, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.active_viewer() {
+            viewer.update(cx, |viewer, cx| {
+                viewer.seek_video(SeekDirection::Backward, cx);
+            });
+        }
+    }
+
+    fn seek_forward(&mut self, _: &SeekForward, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.active_viewer() {
+            viewer.update(cx, |viewer, cx| {
+                viewer.seek_video(SeekDirection::Forward, cx);
+            });
+        }
+    }
+
+    fn step_frame_forward(&mut self, _: &StepFrameForward, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.active_viewer() {
+            viewer.update(cx, Viewer::step_frame);
         }
     }
 
@@ -2003,6 +2028,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::decrease_playback_speed))
             .on_action(cx.listener(Self::increase_playback_speed))
             .on_action(cx.listener(Self::reset_playback_speed))
+            .on_action(cx.listener(Self::seek_backward))
+            .on_action(cx.listener(Self::seek_forward))
+            .on_action(cx.listener(Self::step_frame_forward))
             .on_action(cx.listener(Self::previous_image))
             .on_action(cx.listener(Self::next_image))
             .on_action(cx.listener(Self::go_back))

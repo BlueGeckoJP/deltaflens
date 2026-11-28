@@ -1,7 +1,7 @@
 //! The vertical tabs: a column at the left of the window that lists the tabs
 //! of every pane, as a rail of thumbnails or in full with their names.
 
-use deltaflens_core::{PaneId, Rect, Tab, TabContent, TabGroup, VerticalTabs};
+use deltaflens_core::{PaneId, Rect, Tab, TabContent, TabGroup, VerticalTabs, is_supported_video};
 use gpui::{
     AnyElement, ClickEvent, Context, ElementId, MouseButton, MouseDownEvent, ObjectFit, Pixels,
     Rgba, SharedString, Window, canvas, div, img, prelude::*, px,
@@ -594,7 +594,7 @@ impl WorkspaceView {
     }
 
     /// What stands for a tab in a square of `size`: the thumbnail of an image,
-    /// with corners of `radius`, or an icon.
+    /// with corners of `radius`, or an icon, or a placeholder for a video.
     fn tab_icon(
         &self,
         tab: &Tab,
@@ -611,10 +611,12 @@ impl WorkspaceView {
                     modified: None,
                     size: thumbnail_size,
                 };
-                match self
-                    .thumbnails
-                    .update(cx, |thumbnails, cx| thumbnails.get(&key, cx))
-                {
+                // Videos have no thumbnails yet.
+                let thumbnail = (!is_supported_video(path)).then(|| {
+                    self.thumbnails
+                        .update(cx, |thumbnails, cx| thumbnails.get(&key, cx))
+                });
+                match thumbnail.flatten() {
                     Some(image) => img(image)
                         .flex_shrink_0()
                         .size(px(size))

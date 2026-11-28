@@ -27,6 +27,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [features]
 # Opens AVIF images with dav1d, which must be installed where it is built.
 avif = ["deltaflens-core/avif"]
+# Plays videos with GStreamer, which must be installed where it is built.
+video = ["deltaflens-core/video"]
 
 [lints]
 workspace = true
