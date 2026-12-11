@@ -6,7 +6,6 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 
@@ -14,12 +13,9 @@ use deltaflens_core::{
     SeekDirection, VideoEvent, VideoFrame, VideoPlayer, VideoStart, VideoState, relative_seek,
 };
 use futures::{StreamExt as _, channel::mpsc};
-use gpui::{App, Context, RenderImage, SharedString, Task};
+use gpui::{App, Context, SharedString, Task};
 
-use crate::{
-    images::MAX_TEXTURE_SIZE,
-    render_image::{release_textures, to_render_image},
-};
+use crate::{images::MAX_TEXTURE_SIZE, video_surface::VideoSurface};
 
 /// How often the position is read while playing, so that the seek bar and
 /// the time move on between the frames of a video that has few.
@@ -41,7 +37,7 @@ impl Resume {
 
 /// The frame drawn.
 struct Shown {
-    image: Arc<RenderImage>,
+    surface: VideoSurface,
     /// Where it is in the video, if the stream tells.
     position: Option<Duration>,
 }
@@ -128,13 +124,21 @@ impl VideoPlayback {
     }
 
     /// The frame to draw, once one is decoded.
-    pub fn image(&self) -> Option<&Arc<RenderImage>> {
-        self.shown.as_ref().map(|shown| &shown.image)
+    pub fn surface(&self) -> Option<&VideoSurface> {
+        self.shown.as_ref().map(|shown| &shown.surface)
     }
 
-    /// The size of the frames in pixels, once the first is decoded.
+    /// The natural size of the frames in pixels, once the first is decoded.
     pub fn size(&self) -> Option<(u32, u32)> {
         self.size
+    }
+
+    /// Asks the player to scale frames down to `size`, or back to the natural
+    /// size when `None`.
+    pub fn set_output_size(&mut self, size: Option<(u32, u32)>) {
+        if let Some(player) = &self.player {
+            player.set_output_size(size);
+        }
     }
 
     pub fn position(&self) -> Duration {
@@ -392,19 +396,22 @@ impl VideoPlayback {
     /// freed. The frames that came while the session was busy were dropped
     /// by the player before they were drawn, so they have no textures.
     fn show(&mut self, frame: VideoFrame, cx: &mut App) {
-        let VideoFrame { image, position } = frame;
-        self.size = Some((image.width(), image.height()));
+        let natural_size = frame.natural_size();
+        let position = frame.position();
+        self.size = Some(natural_size);
         // While the seek bar is dragged, the thumb stays under the mouse
-        // rather than at the keyframe shown.
+        // rather than at the keyframe shown; once finished, it stays at the
+        // duration even when a size refresh re-renders the last frame.
         if let Some(position) = position
             && !self.state.is_scrubbing()
+            && !self.state.is_finished()
         {
             self.position = position;
         }
-        match to_render_image(image) {
-            Ok(image) => {
-                if let Some(old) = self.shown.replace(Shown { image, position }) {
-                    release_textures(vec![old.image], cx);
+        match VideoSurface::from_frame(frame) {
+            Ok(surface) => {
+                if let Some(old) = self.shown.replace(Shown { surface, position }) {
+                    old.surface.release(cx);
                 }
             }
             Err(error) => tracing::warn!("{}: {error:#}", self.path.display()),
@@ -436,7 +443,7 @@ impl VideoPlayback {
         self.player = None;
         self.refresh = None;
         if let Some(shown) = self.shown.take() {
-            release_textures(vec![shown.image], cx);
+            shown.surface.release(cx);
         }
     }
 }

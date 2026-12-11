@@ -5,11 +5,12 @@
 //! pitch at other speeds. Subtitles are not shown.
 //!
 //! The frames are copied in the streaming threads of `GStreamer`, which only
-//! keep the latest for the UI and wake it. A thread of its own watches the
-//! bus, as gpui runs no `GLib` main loop; it, and the callers of the player,
-//! ask the pipeline for what [`Sequencer`] decides, under its lock so that
-//! the order holds. No streaming thread takes that lock or changes the state
-//! of the pipeline.
+//! keep the latest for the UI and wake it, taking only the `scaling` lock
+//! briefly to record the natural size and last delivered position. A thread of
+//! its own watches the bus, as gpui runs no `GLib` main loop; it, and the
+//! callers of the player, ask the pipeline for what [`Sequencer`] decides,
+//! under its lock so that the order holds. No streaming thread takes that lock
+//! or changes the state of the pipeline.
 
 use std::{
     path::Path,
@@ -33,13 +34,19 @@ use super::{
 };
 use crate::DecodedImage;
 
-/// What the video sinks do to the frames before their `appsink`. `videoconvert`
-/// and `videoscale` convert the frame to BGRA with square pixels before
-/// `videoflip` turns it upright, since `videoflip` does not take some 10-bit
-/// hardware decoder formats such as `P010_10LE`.
-const CONVERT: &str = "videoconvert ! videoscale \
-    ! capsfilter caps=\"video/x-raw,format=BGRA,pixel-aspect-ratio=1/1\" \
-    ! videoflip video-direction=auto";
+/// What the video sinks do to the frames before their `appsink`.
+/// `videoconvertscale` converts and scales to BGRA with square pixels in a
+/// single pass using `threads` threads (`0` for automatic; `add-borders=false`
+/// so sizes rounded to the nearest pixel stretch rather than pad with black
+/// borders) before `videoflip` turns it upright, since `videoflip` does not
+/// take some 10-bit hardware decoder formats such as `P010_10LE`.
+fn convert_pipeline(threads: u32) -> String {
+    format!(
+        "videoconvertscale n-threads={threads} add-borders=false \
+         ! capsfilter name=output_caps caps=\"video/x-raw,format=BGRA,pixel-aspect-ratio=1/1\" \
+         ! videoflip video-direction=auto"
+    )
+}
 
 /// The properties of the `appsink` of the player. It shows each frame when it
 /// is due, sends `QoS` events upstream so high-speed playback drops late frames
@@ -68,16 +75,32 @@ pub(super) fn init() -> Result<()> {
     }
 }
 
+/// The elements of a video sink built by [`video_sink`].
+pub(super) struct VideoSink {
+    pub(super) bin: gst::Bin,
+    pub(super) sink: AppSink,
+    pub(super) output_caps: gst::Element,
+}
+
 /// A video sink for `playbin3` that gives the frames to its `appsink`, which
-/// has `properties`, upright and in BGRA with square pixels.
-pub(super) fn video_sink(properties: &str) -> Result<(gst::Bin, AppSink)> {
-    let description = format!("{CONVERT} ! appsink name=sink {properties}");
+/// has `properties`, upright and in BGRA with square pixels, using `threads`
+/// threads in `videoconvertscale` (`0` for automatic).
+pub(super) fn video_sink(properties: &str, threads: u32) -> Result<VideoSink> {
+    let convert = convert_pipeline(threads);
+    let description = format!("{convert} ! appsink name=sink {properties}");
     let bin = gst::parse::bin_from_description(&description, true)?;
     let sink = bin
         .by_name("sink")
         .and_then(|sink| sink.downcast::<AppSink>().ok())
         .ok_or_eyre("the video sink has no appsink")?;
-    Ok((bin, sink))
+    let output_caps = bin
+        .by_name("output_caps")
+        .ok_or_eyre("the video sink has no output_caps")?;
+    Ok(VideoSink {
+        bin,
+        sink,
+        output_caps,
+    })
 }
 
 /// `scaletempo`, which keeps the pitch of the audio at other speeds. Without
@@ -108,6 +131,8 @@ fn silent_audio_sink() -> Result<gst::Element> {
 /// the pipeline.
 pub struct VideoPlayer {
     pipeline: Pipeline,
+    output_caps: gst::Element,
+    scaling: Arc<Mutex<Scaling>>,
     /// The volume of `playbin3`.
     volume: StreamVolume,
     sequencer: Arc<Mutex<Sequencer>>,
@@ -115,6 +140,25 @@ pub struct VideoPlayer {
     stopped: Arc<AtomicBool>,
     bus: gst::Bus,
     watcher: Option<thread::JoinHandle<()>>,
+}
+
+/// The upright, square-pixel size of the first frame, and whether `videoflip`
+/// swaps axes relative to `output_caps`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NaturalSize {
+    width: u32,
+    height: u32,
+    /// Whether `videoflip` swaps width and height relative to `output_caps`.
+    swaps_axes: bool,
+}
+
+/// Output scaling state shared between the UI caller and the streaming thread.
+#[derive(Debug, Default)]
+struct Scaling {
+    natural: Option<NaturalSize>,
+    requested: Option<(u32, u32)>,
+    ever_scaled: bool,
+    last_position: Option<Duration>,
 }
 
 impl VideoPlayer {
@@ -146,7 +190,11 @@ impl VideoPlayer {
         init()?;
         // A URI of a relative path is not a file.
         let uri = gst::glib::filename_to_uri(std::path::absolute(path)?, None)?;
-        let (video_sink, sink) = video_sink(APPSINK)?;
+        let VideoSink {
+            bin: video_sink,
+            sink,
+            output_caps,
+        } = video_sink(APPSINK, 0)?;
         let builder = gst::ElementFactory::make("playbin3")
             .property("uri", uri.as_str())
             .property("video-sink", &video_sink)
@@ -168,18 +216,8 @@ impl VideoPlayer {
             inbox: Mutex::default(),
             wake,
         });
-        sink.set_callbacks(
-            AppSinkCallbacks::builder()
-                .new_sample({
-                    let mailbox = mailbox.clone();
-                    move |sink| deliver(sink, sink.pull_sample(), max_size, &mailbox)
-                })
-                .new_preroll({
-                    let mailbox = mailbox.clone();
-                    move |sink| deliver(sink, sink.pull_preroll(), max_size, &mailbox)
-                })
-                .build(),
-        );
+        let scaling = Arc::new(Mutex::new(Scaling::default()));
+        install_callbacks(&sink, max_size, &output_caps, &scaling, &mailbox);
 
         let pipeline = Pipeline { playbin, sink };
         let sequencer = Arc::new(Mutex::new(Sequencer::new(start)));
@@ -188,6 +226,8 @@ impl VideoPlayer {
         // pipeline if starting fails.
         let mut player = Self {
             pipeline,
+            output_caps,
+            scaling,
             volume,
             sequencer,
             mailbox,
@@ -278,6 +318,40 @@ impl VideoPlayer {
         let step = gst::event::Step::new(gst::format::Buffers::ONE, 1.0, true, false);
         if !self.pipeline.sink.send_event(step) {
             tracing::warn!("failed to step to the next frame");
+        }
+    }
+
+    /// Scales frames down to `size` (in upright, square-pixel dimensions),
+    /// or restores the full size when `size` is `None` or at least as large as
+    /// the video. Does nothing before the first frame arrives. While paused
+    /// (including when paused at the end), refreshes the current frame at the
+    /// new size.
+    pub fn set_output_size(&self, size: Option<(u32, u32)>) {
+        let (caps, last_position) = {
+            let mut scaling = self.scaling.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(natural) = scaling.natural else {
+                return;
+            };
+            let target = normalize_output_size(size, natural);
+            if target == scaling.requested {
+                return;
+            }
+            let caps = match output_caps_for(target, natural.swaps_axes) {
+                Ok(caps) => caps,
+                Err(error) => {
+                    tracing::warn!("invalid video output size {target:?}: {error:#}");
+                    return;
+                }
+            };
+            scaling.requested = target;
+            if target.is_some() {
+                scaling.ever_scaled = true;
+            }
+            (caps, scaling.last_position)
+        };
+        self.output_caps.set_property("caps", &caps);
+        if let Some(position) = last_position.or_else(|| self.position()) {
+            self.run(|sequencer| sequencer.refresh_at(position));
         }
     }
 
@@ -415,18 +489,108 @@ fn lock(sequencer: &Mutex<Sequencer>) -> MutexGuard<'_, Sequencer> {
     sequencer.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Clamps `size` to `natural` so neither axis is enlarged, and drops it when
+/// zero or already at least as large as `natural`.
+fn normalize_output_size(size: Option<(u32, u32)>, natural: NaturalSize) -> Option<(u32, u32)> {
+    let (width, height) = size?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let width = width.min(natural.width);
+    let height = height.min(natural.height);
+    (width < natural.width || height < natural.height).then_some((width, height))
+}
+
+/// Builds `output_caps` for BGRA square-pixel output, optionally constrained to
+/// `size` (swapped when `videoflip` rotates by 90° or 270°).
+fn output_caps_for(size: Option<(u32, u32)>, swaps_axes: bool) -> Result<gst::Caps> {
+    let mut builder = gst::Caps::builder("video/x-raw")
+        .field("format", "BGRA")
+        .field("pixel-aspect-ratio", gst::Fraction::new(1, 1));
+    if let Some((width, height)) = size {
+        let (cap_width, cap_height) = if swaps_axes {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        builder = builder
+            .field("width", i32::try_from(cap_width)?)
+            .field("height", i32::try_from(cap_height)?);
+    }
+    Ok(builder.build())
+}
+
+/// Returns whether `videoflip` swapped width and height relative to
+/// `output_caps`.
+fn detect_swaps_axes(output_caps: &gst::Element, width: u32, height: u32) -> bool {
+    let Some(pad) = output_caps.static_pad("src") else {
+        return false;
+    };
+    let Some(caps) = pad.current_caps() else {
+        return false;
+    };
+    let Ok(info) = VideoInfo::from_caps(&caps) else {
+        return false;
+    };
+    info.width() == height && info.height() == width && width != height
+}
+
+/// Wires `appsink` callbacks to deliver decoded frames to `mailbox`.
+fn install_callbacks(
+    sink: &AppSink,
+    max_size: u32,
+    output_caps: &gst::Element,
+    scaling: &Arc<Mutex<Scaling>>,
+    mailbox: &Arc<Mailbox>,
+) {
+    let make_callback = |pull: fn(&AppSink) -> Result<gst::Sample, gst::glib::BoolError>| {
+        let mailbox = mailbox.clone();
+        let output_caps = output_caps.clone();
+        let scaling = scaling.clone();
+        move |sink: &AppSink| deliver(sink, pull(sink), max_size, &output_caps, &scaling, &mailbox)
+    };
+    sink.set_callbacks(
+        AppSinkCallbacks::builder()
+            .new_sample(make_callback(AppSink::pull_sample))
+            .new_preroll(make_callback(AppSink::pull_preroll))
+            .build(),
+    );
+}
+
 /// Copies the frame of `sample` for the UI. A frame that cannot be shown
 /// stops the pipeline with an error, which the bus tells.
 fn deliver(
     sink: &AppSink,
     sample: Result<gst::Sample, gst::glib::BoolError>,
     max_size: u32,
+    output_caps: &gst::Element,
+    scaling: &Mutex<Scaling>,
     mailbox: &Mailbox,
 ) -> Result<gst::FlowSuccess, gst::FlowError> {
     // Fails only while flushing or at the end.
     let sample = sample.map_err(|_| gst::FlowError::Eos)?;
     match copy_frame(&sample, max_size) {
-        Ok(frame) => {
+        Ok(CopiedFrame { image, position }) => {
+            let natural = {
+                let mut scaling = scaling.lock().unwrap_or_else(PoisonError::into_inner);
+                if position.is_some() {
+                    scaling.last_position = position;
+                }
+                if scaling.ever_scaled
+                    && let Some(natural) = scaling.natural
+                {
+                    natural
+                } else {
+                    let measured = NaturalSize {
+                        width: image.width(),
+                        height: image.height(),
+                        swaps_axes: detect_swaps_axes(output_caps, image.width(), image.height()),
+                    };
+                    scaling.natural = Some(measured);
+                    measured
+                }
+            };
+            let frame = VideoFrame::new(image, (natural.width, natural.height), position);
             mailbox.post(VideoEvent::Frame(frame));
             Ok(gst::FlowSuccess::Ok)
         }
@@ -437,9 +601,15 @@ fn deliver(
     }
 }
 
+/// Pixels and stream timestamp extracted from a `GStreamer` sample.
+pub(super) struct CopiedFrame {
+    pub(super) image: DecodedImage,
+    pub(super) position: Option<Duration>,
+}
+
 /// Copies the BGRA pixels of `sample` without the padding at the ends of its
 /// rows. Fails if the frame is larger than `max_size` on either side.
-pub(super) fn copy_frame(sample: &gst::Sample, max_size: u32) -> Result<VideoFrame> {
+pub(super) fn copy_frame(sample: &gst::Sample, max_size: u32) -> Result<CopiedFrame> {
     let caps = sample.caps().ok_or_eyre("the frame has no format")?;
     let info = VideoInfo::from_caps(caps)?;
     if info.format() != VideoFormat::Bgra {
@@ -460,25 +630,50 @@ pub(super) fn copy_frame(sample: &gst::Sample, max_size: u32) -> Result<VideoFra
         .and_then(|&stride| usize::try_from(stride).ok())
         .ok_or_eyre("the frame has no rows")?;
     let data = frame.plane_data(0)?;
-    let row = width as usize * 4;
-    let mut pixels = Vec::with_capacity(row * height as usize);
-    for y in 0..height as usize {
-        let start = y * stride;
-        let pixels_of_row = data
-            .get(start..start + row)
-            .ok_or_eyre("the frame has fewer pixels than its size")?;
-        pixels.extend_from_slice(pixels_of_row);
-    }
+    let pixels = copy_bgra_rows(data, width, height, stride)?;
     let position = buffer.pts().and_then(|pts| {
         sample
             .segment()?
             .downcast_ref::<gst::ClockTime>()?
             .to_stream_time(pts)
     });
-    Ok(VideoFrame {
+    Ok(CopiedFrame {
         image: DecodedImage::new(width, height, pixels),
         position: position.map(Duration::from),
     })
+}
+
+/// Copies `height` rows of `width` BGRA pixels from `data` with row byte stride
+/// `stride`, taking a single slice copy when rows have no padding.
+fn copy_bgra_rows(data: &[u8], width: u32, height: u32, stride: usize) -> Result<Vec<u8>> {
+    let row = (width as usize)
+        .checked_mul(4)
+        .ok_or_eyre("the frame row size overflows")?;
+    let height = height as usize;
+    if stride < row {
+        bail!("the frame stride {stride} is smaller than a row of {row} bytes");
+    }
+    if stride == row {
+        let total = row
+            .checked_mul(height)
+            .ok_or_eyre("the frame pixel count overflows")?;
+        return data
+            .get(..total)
+            .map(<[u8]>::to_vec)
+            .ok_or_eyre("the frame has fewer pixels than its size");
+    }
+    let mut pixels = Vec::with_capacity(
+        row.checked_mul(height)
+            .ok_or_eyre("the frame pixel count overflows")?,
+    );
+    for y in 0..height {
+        let start = y * stride;
+        let pixels_of_row = data
+            .get(start..start + row)
+            .ok_or_eyre("the frame has fewer pixels than its size")?;
+        pixels.extend_from_slice(pixels_of_row);
+    }
+    Ok(pixels)
 }
 
 /// Watches the bus in a thread of its own.
@@ -727,7 +922,7 @@ mod tests {
         /// The first frame at or after `position`.
         fn frame_from(&self, position: Duration) -> VideoFrame {
             self.wait_for(|event| match event {
-                VideoEvent::Frame(frame) if frame.position.is_some_and(|at| at >= position) => {
+                VideoEvent::Frame(frame) if frame.position().is_some_and(|at| at >= position) => {
                     Some(frame)
                 }
                 _ => None,
@@ -758,10 +953,11 @@ mod tests {
     fn first_frame_is_bgra_of_the_video_size() {
         let session = Session::open("rgb-16x8.webm", paused());
         let frame = session.frame();
-        assert_eq!((frame.image.width(), frame.image.height()), (16, 8));
-        assert_eq!(frame.image.pixels().len(), 16 * 8 * 4);
-        assert_eq!(frame.position, Some(Duration::ZERO));
-        assert_close(pixel(&frame.image, 8, 4), RED);
+        assert_eq!((frame.width(), frame.height()), (16, 8));
+        assert_eq!(frame.natural_size(), (16, 8));
+        assert_eq!(frame.image().pixels().len(), 16 * 8 * 4);
+        assert_eq!(frame.position(), Some(Duration::ZERO));
+        assert_close(pixel(frame.image(), 8, 4), RED);
     }
 
     #[test]
@@ -785,7 +981,7 @@ mod tests {
             },
         );
         let last = session.frame_from(secs(2.5));
-        assert_close(pixel(&last.image, 8, 4), BLUE);
+        assert_close(pixel(last.image(), 8, 4), BLUE);
         session.wait_for(|event| (event == VideoEvent::EndOfStream).then_some(()));
     }
 
@@ -797,11 +993,11 @@ mod tests {
         session.player.seek(secs(1.5), true);
         let frame = session.frame_from(secs(1.0));
         assert!(
-            frame.position.unwrap().abs_diff(secs(1.5)) < secs(0.15),
+            frame.position().unwrap().abs_diff(secs(1.5)) < secs(0.15),
             "{:?}",
-            frame.position
+            frame.position()
         );
-        assert_close(pixel(&frame.image, 8, 4), GREEN);
+        assert_close(pixel(frame.image(), 8, 4), GREEN);
     }
 
     #[test]
@@ -815,22 +1011,22 @@ mod tests {
             },
         );
         let frame = session.frame_from(secs(2.0));
-        assert_close(pixel(&frame.image, 8, 4), BLUE);
+        assert_close(pixel(frame.image(), 8, 4), BLUE);
     }
 
     #[test]
     fn step_shows_the_next_frame() {
         let session = Session::open("rgb-16x8.webm", paused());
         let first = session.frame();
-        assert_eq!(first.position, Some(Duration::ZERO));
+        assert_eq!(first.position(), Some(Duration::ZERO));
         // Once prerolled.
         session.wait_for(|event| matches!(event, VideoEvent::Duration(_)).then_some(()));
         session.player.step_frame();
         let next = session.frame_from(secs(0.05));
         assert!(
-            next.position.unwrap().abs_diff(secs(0.1)) < secs(0.02),
+            next.position().unwrap().abs_diff(secs(0.1)) < secs(0.02),
             "{:?}",
-            next.position
+            next.position()
         );
     }
 
@@ -865,7 +1061,11 @@ mod tests {
         /// The next frame, which must be near the start.
         fn frame_at_the_start(&self) {
             let frame = self.frame();
-            assert!(frame.position.unwrap() < secs(0.5), "{:?}", frame.position);
+            assert!(
+                frame.position().unwrap() < secs(0.5),
+                "{:?}",
+                frame.position()
+            );
         }
     }
 
@@ -922,11 +1122,11 @@ mod tests {
         session.player.seek(secs(2.5), true);
         let frame = session.frame_from(secs(2.0));
         assert!(
-            frame.position.unwrap().abs_diff(secs(2.5)) < secs(0.15),
+            frame.position().unwrap().abs_diff(secs(2.5)) < secs(0.15),
             "{:?}",
-            frame.position
+            frame.position()
         );
-        assert_close(pixel(&frame.image, 8, 4), BLUE);
+        assert_close(pixel(frame.image(), 8, 4), BLUE);
     }
 
     #[test]
@@ -941,7 +1141,7 @@ mod tests {
             },
         );
         let frame = session.frame_from(secs(2.5));
-        assert_close(pixel(&frame.image, 8, 4), BLUE);
+        assert_close(pixel(frame.image(), 8, 4), BLUE);
     }
 
     #[test]
@@ -950,9 +1150,9 @@ mod tests {
         // shown turned 90° clockwise, with red on top.
         let session = Session::open("rotate-90-16x8.mp4", paused());
         let frame = session.frame();
-        assert_eq!((frame.image.width(), frame.image.height()), (8, 16));
-        assert_close(pixel(&frame.image, 4, 3), RED);
-        assert_close(pixel(&frame.image, 4, 12), BLUE);
+        assert_eq!((frame.width(), frame.height()), (8, 16));
+        assert_close(pixel(frame.image(), 4, 3), RED);
+        assert_close(pixel(frame.image(), 4, 12), BLUE);
     }
 
     #[test]
@@ -965,7 +1165,7 @@ mod tests {
     #[test]
     fn frames_up_to_the_limit_are_shown() {
         let session = Session::try_open("rgb-16x8.webm", paused(), 16).unwrap();
-        assert_eq!(session.frame().image.width(), 16);
+        assert_eq!(session.frame().width(), 16);
         let session = Session::try_open("rgb-16x8.webm", paused(), 15).unwrap();
         session.error();
     }
@@ -1210,7 +1410,7 @@ mod tests {
             woken,
             taken: RefCell::default(),
         };
-        assert_eq!(session.frame().image.width(), 16);
+        assert_eq!(session.frame().width(), 16);
     }
 
     #[test]
@@ -1220,5 +1420,219 @@ mod tests {
             session.frame();
             drop(session);
         }
+    }
+
+    #[test]
+    fn paused_size_change_delivers_a_frame_without_seeking() {
+        let session = Session::open("rgb-16x8.webm", paused());
+        let first = session.frame();
+        assert_eq!((first.width(), first.height()), (16, 8));
+
+        session.player.set_output_size(Some((8, 4)));
+        let scaled = session.frame();
+        assert_eq!((scaled.width(), scaled.height()), (8, 4));
+        assert_eq!(scaled.natural_size(), (16, 8));
+        assert_close(pixel(scaled.image(), 4, 2), RED);
+
+        session.player.set_output_size(None);
+        let restored = session.frame();
+        assert_eq!((restored.width(), restored.height()), (16, 8));
+        assert_eq!(restored.natural_size(), (16, 8));
+        assert_close(pixel(restored.image(), 8, 4), RED);
+    }
+
+    #[test]
+    fn finished_size_change_delivers_a_frame_after_pause() {
+        let session = Session::open("rgb-16x8.webm", fast());
+        session.end();
+        // Matches VideoPlayback::reach_end, which pauses the player at EOS.
+        session.player.pause();
+        session.player.set_output_size(Some((8, 4)));
+        let scaled = session.frame();
+        assert_eq!((scaled.width(), scaled.height()), (8, 4));
+        assert_eq!(scaled.natural_size(), (16, 8));
+        assert_close(pixel(scaled.image(), 4, 2), BLUE);
+    }
+
+    #[test]
+    fn rotated_sink_scales_with_swapped_axes() {
+        init().unwrap();
+        let raw_caps = gst::Caps::builder("video/x-raw")
+            .field("format", "BGRA")
+            .field("width", 16i32)
+            .field("height", 8i32)
+            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+            .field("framerate", gst::Fraction::new(10, 1))
+            .build();
+        let appsrc = gstreamer_app::AppSrc::builder()
+            .caps(&raw_caps)
+            .format(gst::Format::Time)
+            .build();
+        let taginject = gst::ElementFactory::make("taginject")
+            .property("tags", "image-orientation=\"rotate-90\"")
+            .build()
+            .unwrap();
+        let VideoSink {
+            bin: video_sink,
+            sink,
+            output_caps,
+        } = video_sink("sync=false max-buffers=2 drop=false", 1).unwrap();
+
+        let (sender, woken) = mpsc::channel();
+        let mailbox = Arc::new(Mailbox {
+            inbox: Mutex::default(),
+            wake: Box::new(move || {
+                let _ = sender.send(());
+            }),
+        });
+        let scaling = Arc::new(Mutex::new(Scaling::default()));
+        install_callbacks(&sink, MAX_SIZE, &output_caps, &scaling, &mailbox);
+
+        let pipeline = gst::Pipeline::new();
+        pipeline
+            .add_many([appsrc.upcast_ref(), &taginject, video_sink.upcast_ref()])
+            .unwrap();
+        gst::Element::link_many([appsrc.upcast_ref(), &taginject, video_sink.upcast_ref()])
+            .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let push_bgra_frame = |pts_ms: u64| {
+            // 16x8 BGRA: left half RED, right half BLUE.
+            let mut pixels = Vec::with_capacity(16 * 8 * 4);
+            for _ in 0..8 {
+                for x in 0..16 {
+                    pixels.extend_from_slice(if x < 8 { &RED } else { &BLUE });
+                }
+            }
+            let mut buffer = gst::Buffer::from_slice(pixels);
+            {
+                let buf = buffer.get_mut().unwrap();
+                buf.set_pts(gst::ClockTime::from_mseconds(pts_ms));
+                buf.set_duration(gst::ClockTime::from_mseconds(100));
+            }
+            appsrc.push_buffer(buffer).unwrap();
+        };
+
+        let next_frame_from = |min_pos: Duration| {
+            let deadline = Instant::now() + secs(5.0);
+            loop {
+                for event in std::mem::take(&mut *mailbox.lock()) {
+                    if let VideoEvent::Frame(frame) = event
+                        && frame.position().is_some_and(|pos| pos >= min_pos)
+                    {
+                        return frame;
+                    }
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "no frame came from rotated sink");
+                let _ = woken.recv_timeout(left.min(Duration::from_millis(50)));
+            }
+        };
+
+        push_bgra_frame(0);
+        let first = next_frame_from(Duration::ZERO);
+        assert_eq!((first.width(), first.height()), (8, 16));
+        assert_eq!(first.natural_size(), (8, 16));
+        assert_close(pixel(first.image(), 4, 3), RED);
+        assert_close(pixel(first.image(), 4, 12), BLUE);
+        let natural = scaling.lock().unwrap().natural.unwrap();
+        assert!(natural.swaps_axes);
+
+        let caps = output_caps_for(Some((4, 8)), natural.swaps_axes).unwrap();
+        scaling.lock().unwrap().ever_scaled = true;
+        output_caps.set_property("caps", &caps);
+        push_bgra_frame(100);
+        let scaled = next_frame_from(Duration::from_millis(100));
+        assert_eq!((scaled.width(), scaled.height()), (4, 8));
+        assert_eq!(scaled.natural_size(), (8, 16));
+        assert_close(pixel(scaled.image(), 2, 1), RED);
+        assert_close(pixel(scaled.image(), 2, 6), BLUE);
+
+        let _ = appsrc.end_of_stream();
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn non_proportional_output_size_has_no_black_borders() {
+        let session = Session::open("rgb-16x8.webm", paused());
+        session.frame();
+
+        session.player.set_output_size(Some((7, 4)));
+        let scaled = session.frame();
+        assert_eq!((scaled.width(), scaled.height()), (7, 4));
+        for (x, y) in [(0, 0), (6, 0), (0, 3), (6, 3)] {
+            assert_close(pixel(scaled.image(), x, y), RED);
+        }
+    }
+
+    #[test]
+    fn rotated_video_scales_preserving_orientation_and_colors() {
+        let session = Session::open("rotate-90-16x8.mp4", paused());
+        let first = session.frame();
+        assert_eq!((first.width(), first.height()), (8, 16));
+
+        session.player.set_output_size(Some((4, 8)));
+        let scaled = session.frame();
+        assert_eq!((scaled.width(), scaled.height()), (4, 8));
+        assert_eq!(scaled.natural_size(), (8, 16));
+        assert_close(pixel(scaled.image(), 2, 1), RED);
+        assert_close(pixel(scaled.image(), 2, 6), BLUE);
+    }
+
+    #[test]
+    fn copy_bgra_rows_handles_packed_and_padded_strides() {
+        let row0 = [1, 2, 3, 4, 5, 6, 7, 8];
+        let row1 = [9, 10, 11, 12, 13, 14, 15, 16];
+        let mut packed = Vec::new();
+        packed.extend_from_slice(&row0);
+        packed.extend_from_slice(&row1);
+        assert_eq!(copy_bgra_rows(&packed, 2, 2, 8).unwrap(), packed);
+
+        let mut padded = Vec::new();
+        padded.extend_from_slice(&row0);
+        padded.extend_from_slice(&[99, 99, 99, 99]);
+        padded.extend_from_slice(&row1);
+        padded.extend_from_slice(&[88, 88, 88, 88]);
+        assert_eq!(copy_bgra_rows(&padded, 2, 2, 12).unwrap(), packed);
+
+        assert!(copy_bgra_rows(&packed[..12], 2, 2, 8).is_err());
+        assert!(copy_bgra_rows(&packed, 2, 2, 4).is_err());
+    }
+
+    #[test]
+    fn normalize_output_size_clamps_to_natural_and_drops_upscales() {
+        let natural = NaturalSize {
+            width: 1920,
+            height: 1080,
+            swaps_axes: false,
+        };
+        assert_eq!(normalize_output_size(None, natural), None);
+        assert_eq!(normalize_output_size(Some((0, 540)), natural), None);
+        assert_eq!(normalize_output_size(Some((960, 0)), natural), None);
+        assert_eq!(normalize_output_size(Some((1920, 1080)), natural), None);
+        assert_eq!(normalize_output_size(Some((3840, 2160)), natural), None);
+        assert_eq!(
+            normalize_output_size(Some((960, 540)), natural),
+            Some((960, 540))
+        );
+        assert_eq!(
+            normalize_output_size(Some((960, 1400)), natural),
+            Some((960, 1080))
+        );
+    }
+
+    #[test]
+    fn output_caps_swaps_axes_when_rotated() {
+        init().unwrap();
+        let caps = output_caps_for(Some((720, 1280)), true).unwrap();
+        let info = VideoInfo::from_caps(&caps).unwrap();
+        assert_eq!((info.width(), info.height()), (1280, 720));
+
+        let unrotated = output_caps_for(Some((720, 1280)), false).unwrap();
+        let unrotated_info = VideoInfo::from_caps(&unrotated).unwrap();
+        assert_eq!(
+            (unrotated_info.width(), unrotated_info.height()),
+            (720, 1280)
+        );
     }
 }

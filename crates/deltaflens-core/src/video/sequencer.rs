@@ -172,6 +172,37 @@ impl Sequencer {
         self.is_prerolled() && !self.playing
     }
 
+    /// Seeks accurately to `position` to re-render the current frame (for
+    /// example after output caps change) while paused, unless a seek is
+    /// already under way. Before preroll, records `position` so prerolling
+    /// seeks there instead.
+    pub fn refresh_at(&mut self, position: Duration) -> Option<Command> {
+        if self.playing {
+            return None;
+        }
+        match &mut self.phase {
+            Phase::Opening { start } => {
+                start.get_or_insert(position);
+                None
+            }
+            Phase::Prerolled {
+                seeking: false,
+                pending: None,
+            } => {
+                self.phase = Phase::Prerolled {
+                    seeking: true,
+                    pending: None,
+                };
+                Some(Command::Seek(Seek {
+                    position: Some(position),
+                    rate: self.rate,
+                    accurate: true,
+                }))
+            }
+            Phase::Prerolled { .. } => None,
+        }
+    }
+
     fn is_prerolled(&self) -> bool {
         matches!(self.phase, Phase::Prerolled { .. })
     }
@@ -328,5 +359,31 @@ mod tests {
         assert_eq!(sequencer.set_playing(false), None);
         assert!(sequencer.can_step());
         assert_eq!(sequencer.set_playing(true), Some(Command::Play));
+    }
+
+    #[test]
+    fn refresh_at_seeks_only_when_paused_and_idle() {
+        let mut opening = Sequencer::new(&VideoStart {
+            playing: false,
+            ..VideoStart::default()
+        });
+        assert_eq!(opening.refresh_at(secs(2)), None);
+        assert_eq!(opening.prerolled(), [seek(Some(secs(2)), 1.0, true)]);
+
+        let mut playing = ready();
+        assert_eq!(playing.refresh_at(secs(2)), None);
+
+        playing.set_playing(false);
+        assert_eq!(
+            playing.refresh_at(secs(2)),
+            Some(seek(Some(secs(2)), 1.0, true))
+        );
+        // A seek is now under way, so another refresh is skipped.
+        assert_eq!(playing.refresh_at(secs(3)), None);
+        playing.prerolled();
+        assert_eq!(
+            playing.refresh_at(secs(3)),
+            Some(seek(Some(secs(3)), 1.0, true))
+        );
     }
 }

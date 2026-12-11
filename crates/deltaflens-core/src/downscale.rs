@@ -9,6 +9,41 @@ use fast_image_resize::{
 
 use crate::DecodedImage;
 
+/// The output resolution requested of a video player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoScale {
+    Full,
+    Scaled(u32, u32),
+}
+
+impl VideoScale {
+    #[must_use]
+    pub fn from_size(size: Option<(u32, u32)>) -> Self {
+        match size {
+            Some((width, height)) => Self::Scaled(width, height),
+            None => Self::Full,
+        }
+    }
+
+    #[must_use]
+    pub fn size(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Full => None,
+            Self::Scaled(width, height) => Some((width, height)),
+        }
+    }
+
+    /// Whether switching from `other` to `self` increases either dimension.
+    #[must_use]
+    pub fn is_larger_than(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Full, Self::Scaled(_, _)) => true,
+            (Self::Scaled(w1, h1), Self::Scaled(w2, h2)) => w1 > w2 || h1 > h2,
+            (_, Self::Full) => false,
+        }
+    }
+}
+
 /// The ratio between two sizes that downscaled images are made at. Scales in
 /// between show the next larger size, shrunk a little by the GPU, so that
 /// zooming does not make a new image at every step.
@@ -163,5 +198,21 @@ mod tests {
         assert_eq!(downscaled_size(3840, 2160, 0.0), None);
         assert_eq!(downscaled_size(3840, 2160, -1.0), None);
         assert_eq!(downscaled_size(3840, 2160, f32::NAN), None);
+    }
+
+    #[test]
+    fn video_scale_round_trips_and_compares_growth() {
+        assert_eq!(VideoScale::from_size(None), VideoScale::Full);
+        assert_eq!(VideoScale::Full.size(), None);
+        let small = VideoScale::from_size(Some((640, 360)));
+        let large = VideoScale::from_size(Some((1280, 720)));
+        assert_eq!(small.size(), Some((640, 360)));
+
+        assert!(VideoScale::Full.is_larger_than(small));
+        assert!(large.is_larger_than(small));
+        assert!(!small.is_larger_than(large));
+        assert!(!small.is_larger_than(small));
+        assert!(!small.is_larger_than(VideoScale::Full));
+        assert!(!VideoScale::Full.is_larger_than(VideoScale::Full));
     }
 }

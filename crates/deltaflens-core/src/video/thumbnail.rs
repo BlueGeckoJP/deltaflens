@@ -15,7 +15,7 @@ use eyre::{OptionExt as _, Result, WrapErr as _, bail, ensure, eyre};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::AppSink;
 
-use super::player::{copy_frame, init, video_sink};
+use super::player::{VideoSink, copy_frame, init, video_sink};
 use crate::DecodedImage;
 
 /// The properties of the `appsink`. Nothing is played, so frames need not wait
@@ -65,7 +65,11 @@ fn thumbnail_frame_inner(path: &Path) -> Result<DecodedImage> {
     init()?;
     // A URI of a relative path is not a file.
     let uri = gst::glib::filename_to_uri(std::path::absolute(path)?, None)?;
-    let (video_sink, sink) = video_sink(APPSINK)?;
+    let VideoSink {
+        bin: video_sink,
+        sink,
+        ..
+    } = video_sink(APPSINK, 1)?;
     let playbin = gst::ElementFactory::make("playbin3")
         .property("uri", uri.as_str())
         .property("video-sink", &video_sink)

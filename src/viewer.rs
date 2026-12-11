@@ -5,7 +5,7 @@ use std::{
 };
 
 use deltaflens_core::{
-    DEFAULT_PLAYBACK_SPEED, Direction, PlaybackState, Rect, SeekDirection, VOLUME_STEP,
+    DEFAULT_PLAYBACK_SPEED, Direction, PlaybackState, Rect, SeekDirection, VOLUME_STEP, VideoScale,
     ViewTransform, downscaled_size, format_position, format_speed, is_supported_video, list_media,
     neighbor_media, parse_speed, position_at, position_fraction, prefetch_images, visible_tiles,
     volume_at,
@@ -22,6 +22,7 @@ use crate::{
     images::{ImageKey, Images, ImagesEvent, Picture, Request},
     menu::{ContextMenu, Menu},
     playback::{NotAnimated, Playback, Resume, frame_at, seek_fraction},
+    render_image::paint_image,
     settings::SettingsStore,
     text_input::{TextInput, TextInputEvent},
     theme::{Theme, theme},
@@ -149,6 +150,12 @@ pub struct Viewer {
     /// Where the video was left when the tab was hidden, to go on from there
     /// when it is shown again.
     video_resume: Option<(ImageKey, video_playback::Resume)>,
+    /// The output size last asked of the video player, or `None` before it
+    /// has been asked for the current video.
+    video_output_size: Option<VideoScale>,
+    /// Asks the video player for a smaller output size once the scale stays
+    /// the same. Dropping it cancels that.
+    video_scale_task: Option<(VideoScale, Task<()>)>,
     /// The bounds of the seek bar in the last frame, to tell the frame under
     /// the mouse.
     seek_bar: Option<Bounds<Pixels>>,
@@ -268,6 +275,8 @@ impl Viewer {
             still: None,
             video: None,
             video_resume: None,
+            video_output_size: None,
+            video_scale_task: None,
             seek_bar: None,
             volume_slider: None,
             speed_input,
@@ -288,6 +297,8 @@ impl Viewer {
             self.resume = None;
             self.video = None;
             self.video_resume = None;
+            self.video_output_size = None;
+            self.video_scale_task = None;
             self.clear_control_drag();
         }
         self.key = key;
@@ -410,6 +421,10 @@ impl Viewer {
     /// [`DOWNSCALE_DELAY`]. One already made is used at once.
     fn on_layout(&mut self, bounds: Bounds<Pixels>, scale_factor: f32, cx: &mut Context<Self>) {
         self.viewport = Some((bounds, scale_factor));
+        if self.is_video() {
+            self.update_video_output_size(cx);
+            return;
+        }
         let wanted = self.downscaled_key(cx);
         if wanted == self.wanted_downscaled {
             // Back to the scale before a change that did not last.
@@ -476,6 +491,53 @@ impl Viewer {
         let overview = picture.image.size(0);
         let smaller = i64::from(size.0) < i64::from(overview.width.0);
         smaller.then(|| key.downscaled(size))
+    }
+
+    /// The downscaled pixel dimensions for the current video at its viewport
+    /// scale, or [`VideoScale::Full`] when the full resolution should be used.
+    fn wanted_video_size(&self, cx: &App) -> Option<VideoScale> {
+        let (width, height) = self.video_playback(cx)?.size()?;
+        let (image_size, viewport) = self.sizes(cx)?;
+        let scale = self.transform.scale(image_size, viewport);
+        Some(VideoScale::from_size(downscaled_size(width, height, scale)))
+    }
+
+    /// Updates the video player's output size to match the current viewport
+    /// scale, immediately when opening or growing, and debounced when
+    /// shrinking.
+    fn update_video_output_size(&mut self, cx: &mut Context<Self>) {
+        let Some(wanted) = self.wanted_video_size(cx) else {
+            return;
+        };
+        if self.video_output_size == Some(wanted) {
+            self.video_scale_task = None;
+            return;
+        }
+        if self
+            .video_scale_task
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == wanted)
+        {
+            return;
+        }
+        if self
+            .video_output_size
+            .is_none_or(|current| wanted.is_larger_than(current))
+        {
+            self.apply_video_output_size(wanted, cx);
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DOWNSCALE_DELAY).await;
+            let _ = this.update(cx, |this, cx| this.apply_video_output_size(wanted, cx));
+        });
+        self.video_scale_task = Some((wanted, task));
+    }
+
+    fn apply_video_output_size(&mut self, wanted: VideoScale, cx: &mut Context<Self>) {
+        self.video_scale_task = None;
+        self.video_output_size = Some(wanted);
+        self.update_video(cx, |playback, _| playback.set_output_size(wanted.size()));
     }
 
     /// Lists the images and videos in the folder of the current file in the
@@ -671,6 +733,8 @@ impl Viewer {
             playback: playback.clone(),
             _subscription: subscription,
         });
+        self.video_output_size = None;
+        self.video_scale_task = None;
         // It may have failed to open, or go on at another speed.
         self.on_video_changed(&playback, cx);
     }
@@ -692,6 +756,7 @@ impl Viewer {
         if (self.speed(cx) - self.shown_speed).abs() > f32::EPSILON {
             self.show_speed(cx);
         }
+        self.update_video_output_size(cx);
         cx.notify();
     }
 
@@ -699,6 +764,8 @@ impl Viewer {
     /// there. Dropping the session stops it and frees its texture.
     fn suspend_video(&mut self, cx: &mut Context<Self>) {
         self.clear_control_drag();
+        self.video_output_size = None;
+        self.video_scale_task = None;
         if let Some(video) = self.video.take() {
             self.video_resume = video
                 .playback
@@ -1000,6 +1067,8 @@ impl Viewer {
         self.downscaled = None;
         self.animation = None;
         self.video = None;
+        self.video_output_size = None;
+        self.video_scale_task = None;
         self.clear_control_drag();
         self.error = Some(error);
         self.transform.reset();
@@ -1188,7 +1257,7 @@ impl Viewer {
         };
         let tiles = match image {
             Some(image) => {
-                paint_image(window, bounds, rect, image, &self.key);
+                paint_image(window, bounds, rect, image, &self.key.path);
                 Vec::new()
             }
             None => paint_tiles(window, bounds, rect, picture, &self.key),
@@ -1199,13 +1268,13 @@ impl Viewer {
     /// Draws the frame of the video shown, as large as an image of its size.
     fn paint_video(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(playback) = self.video_playback(cx)
-            && let (Some(image), Some(size)) = (playback.image(), playback.size())
+            && let (Some(surface), Some(size)) = (playback.surface(), playback.size())
         {
             let rect = self.transform.image_rect(
                 image_size(size, window.scale_factor()),
                 to_core_size(bounds.size),
             );
-            paint_image(window, bounds, rect, image, &self.key);
+            surface.paint(window, bounds, rect, &self.key.path);
         }
         // Frees the tiles of the image drawn before, if any.
         self.set_drawn_tiles(self.key.clone(), Vec::new(), cx);
@@ -1784,30 +1853,6 @@ fn paint_seek_bar(
     window.paint_quad(fill(thumb, theme.accent).corner_radii(radius));
 }
 
-/// Draws `image` over `rect`, relative to the viewer `bounds`.
-fn paint_image(
-    window: &mut Window,
-    bounds: Bounds<Pixels>,
-    rect: Rect,
-    image: &Arc<RenderImage>,
-    key: &ImageKey,
-) {
-    let image_bounds = Bounds::new(
-        bounds.origin + point(px(rect.origin.x), px(rect.origin.y)),
-        size(px(rect.size.width), px(rect.size.height)),
-    );
-    if let Err(error) = window.paint_image(
-        bounds,
-        image_bounds,
-        gpui::Corners::default(),
-        image.clone(),
-        0,
-        false,
-    ) {
-        tracing::error!("failed to paint {}: {error:#}", key.path.display());
-    }
-}
-
 /// Draws the tiles of `picture` on screen, the image being over `rect`, and
 /// returns their indices.
 #[allow(clippy::cast_precision_loss)]
@@ -1845,7 +1890,7 @@ fn paint_tiles(
                 height: tile.height as f32 * scale,
             },
         };
-        paint_image(window, bounds, tile_rect, image, key);
+        paint_image(window, bounds, tile_rect, image, &key.path);
     }
     visible
 }

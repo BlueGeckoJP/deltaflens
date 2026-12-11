@@ -32,7 +32,7 @@ pub use decode::{
     AnimationInfo, DecodedFrame, DecodedImage, FrameSource, LoopCount, decode, is_supported_image,
     open_animation, thumbnail,
 };
-pub use downscale::{downscale, downscaled_size};
+pub use downscale::{VideoScale, downscale, downscaled_size};
 pub use explorer::{Entry, EntryKind, Sort, SortKey, SortOrder, list_entries, sort_entries};
 pub use folder::{Direction, list_media, neighbor_media, prefetch_images};
 pub use history::History;

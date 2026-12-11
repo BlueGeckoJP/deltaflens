@@ -77,6 +77,10 @@ impl VideoPlayer {
         match self.never {}
     }
 
+    pub fn set_output_size(&self, _size: Option<(u32, u32)>) {
+        match self.never {}
+    }
+
     #[must_use]
     pub fn position(&self) -> Option<Duration> {
         match self.never {}

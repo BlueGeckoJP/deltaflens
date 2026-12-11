@@ -10,6 +10,7 @@ mod text_input;
 mod theme;
 mod thumbnails;
 mod video_playback;
+mod video_surface;
 mod viewer;
 mod window_frame;
 mod workspace_view;

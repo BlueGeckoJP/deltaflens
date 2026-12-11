@@ -190,10 +190,64 @@ impl Default for VideoStart {
 /// A decoded frame of a video.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoFrame {
-    /// Upright, with square pixels.
-    pub image: DecodedImage,
+    /// Upright, with square pixels, possibly scaled down for display.
+    image: DecodedImage,
+    /// The upright, square-pixel size of the video before output scaling.
+    natural_size: (u32, u32),
     /// Where it is in the video, if the stream tells.
-    pub position: Option<Duration>,
+    position: Option<Duration>,
+}
+
+impl VideoFrame {
+    #[cfg(feature = "video")]
+    pub(crate) fn new(
+        image: DecodedImage,
+        natural_size: (u32, u32),
+        position: Option<Duration>,
+    ) -> Self {
+        Self {
+            image,
+            natural_size,
+            position,
+        }
+    }
+
+    /// The width of this frame's pixel buffer.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.image.width()
+    }
+
+    /// The height of this frame's pixel buffer.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.image.height()
+    }
+
+    /// The upright, square-pixel size of the video before output scaling.
+    #[must_use]
+    pub fn natural_size(&self) -> (u32, u32) {
+        self.natural_size
+    }
+
+    /// Where this frame is in the video, if the stream tells.
+    #[must_use]
+    pub fn position(&self) -> Option<Duration> {
+        self.position
+    }
+
+    /// The decoded BGRA pixels of this frame.
+    #[cfg(all(test, feature = "video"))]
+    #[must_use]
+    pub(crate) fn image(&self) -> &DecodedImage {
+        &self.image
+    }
+
+    /// Takes the decoded BGRA pixels of this frame.
+    #[must_use]
+    pub fn into_image(self) -> DecodedImage {
+        self.image
+    }
 }
 
 /// What a [`VideoPlayer`] tells.
