@@ -5,7 +5,8 @@ use std::rc::Rc;
 
 use gpui::{
     Action, App, ClickEvent, Context, Entity, KeybindingKeystroke, Modifiers, MouseDownEvent,
-    Pixels, Point, Rgba, SharedString, Window, anchored, canvas, deferred, div, prelude::*, px,
+    OperatingSystem, Pixels, Point, Rgba, SharedString, Window, anchored, canvas, deferred, div,
+    prelude::*, px,
 };
 
 use crate::{
@@ -310,7 +311,7 @@ fn shortcut_text(keystrokes: &[KeybindingKeystroke]) -> String {
             // depend on the system, so gpui names them.
             let modifiers = keystroke.modifiers();
             if modifiers.platform || modifiers.function {
-                keystroke.to_string()
+                keystroke.display(host_os()).to_string()
             } else {
                 keystroke_text(*modifiers, keystroke.key())
             }
@@ -348,6 +349,18 @@ fn keystroke_text(modifiers: Modifiers, key: &str) -> String {
     text
 }
 
+const fn host_os() -> OperatingSystem {
+    if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        OperatingSystem::Windows
+    } else if cfg!(target_os = "freebsd") {
+        OperatingSystem::FreeBsd
+    } else {
+        OperatingSystem::Linux
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::Keystroke;
@@ -358,7 +371,9 @@ mod tests {
         let keystrokes: Vec<_> = source
             .split(' ')
             .map(|keystroke| {
-                KeybindingKeystroke::from_keystroke(Keystroke::parse(keystroke).unwrap())
+                KeybindingKeystroke::from_keystroke(
+                    Keystroke::parse_with_os(keystroke, host_os()).unwrap(),
+                )
             })
             .collect();
         shortcut_text(&keystrokes)

@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # System libraries needed to build gpui (see script/linux in the Zed repository).
+      # System libraries needed to build gpui (see the zed-industries/gpui repository).
       - name: Install system dependencies
         run: |
           sudo apt-get update

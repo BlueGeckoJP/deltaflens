@@ -92,7 +92,7 @@ fn main() -> Result<()> {
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
-        let result = cx.open_window(options, |window, cx| {
+        let open_window = cx.open_window(options, |window, cx| {
             cx.new(|cx| {
                 let mut view = WorkspaceView::new(window, cx);
                 let restored = view.restore_session(window, cx);
@@ -106,17 +106,18 @@ fn main() -> Result<()> {
                 view
             })
         });
-        match result {
+        cx.spawn(async move |cx| match open_window.await {
             Ok(window) => {
                 if let Some(listener) = listener {
-                    open_handed_over_paths(listener, window, cx);
+                    cx.update(|cx| open_handed_over_paths(listener, window, cx));
                 }
             }
             Err(error) => {
                 tracing::error!("failed to open window: {error:#}");
-                cx.quit();
+                cx.update(|cx| cx.quit());
             }
-        }
+        })
+        .detach();
     });
 
     Ok(())
@@ -268,7 +269,7 @@ mod tests {
 
     /// The actions that `keystroke` dispatches where the focused element is
     /// in `contexts`, as gpui matches them.
-    fn bound_to(keystroke: &str, contexts: &[&str]) -> Vec<Box<dyn gpui::Action>> {
+    fn bound_to(keystroke: &'static str, contexts: &[&str]) -> Vec<Box<dyn gpui::Action>> {
         let keymap = gpui::Keymap::new(key_bindings());
         let contexts: Vec<_> = contexts
             .iter()

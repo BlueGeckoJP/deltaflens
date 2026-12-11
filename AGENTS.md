@@ -20,7 +20,7 @@ Zed の `Pane` / `PaneGroup` と同じ考え方。
 ## gpui について
 
 - gpui は 1.0 前で API がよく変わり、AI の知識は古いことが多い。
-- 推測で書かない。実装の前に `~/.cargo/git/checkouts/` にある gpui のソースや、Zed 本体、gpui のサンプル（`crates/gpui/examples/`）を読んで、実在する API を確かめる。
+- 推測で書かない。実装の前に `~/.cargo/registry/src/` にある `gpui` / `gpui_platform` のソースやサンプル（`examples/`）を読んで、実在する API を確かめる。
 
 ## 作業を終える前に
 
