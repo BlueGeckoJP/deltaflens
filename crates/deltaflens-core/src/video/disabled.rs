@@ -6,7 +6,7 @@ use std::{convert::Infallible, path::Path, time::Duration};
 
 use eyre::{Result, bail};
 
-use super::{VideoEvent, VideoStart};
+use super::{DmaBufTarget, VideoEvent, VideoStart};
 use crate::DecodedImage;
 
 /// Fails, as deltaflens is built without the `video` feature.
@@ -34,8 +34,23 @@ impl VideoPlayer {
     /// Always.
     pub fn open(
         path: &Path,
+        start: &VideoStart,
+        max_size: u32,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::open_with_dmabuf(path, start, max_size, None, wake)
+    }
+
+    /// Fails, as deltaflens is built without the `video` feature.
+    ///
+    /// # Errors
+    ///
+    /// Always.
+    pub fn open_with_dmabuf(
+        path: &Path,
         _start: &VideoStart,
         _max_size: u32,
+        _dmabuf: Option<&DmaBufTarget>,
         _wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
         bail!(
@@ -78,6 +93,11 @@ impl VideoPlayer {
     }
 
     pub fn set_output_size(&self, _size: Option<(u32, u32)>) {
+        match self.never {}
+    }
+
+    #[must_use]
+    pub fn is_dmabuf(&self) -> bool {
         match self.never {}
     }
 

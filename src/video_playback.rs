@@ -10,7 +10,8 @@ use std::{
 };
 
 use deltaflens_core::{
-    SeekDirection, VideoEvent, VideoFrame, VideoPlayer, VideoStart, VideoState, relative_seek,
+    DmaBufTarget, SeekDirection, VideoEvent, VideoFrame, VideoPlayer, VideoStart, VideoState,
+    relative_seek,
 };
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{App, Context, SharedString, Task};
@@ -42,6 +43,14 @@ struct Shown {
     position: Option<Duration>,
 }
 
+/// DMA-BUF fallback and verification lifecycle for a single video playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DmaBufStatus {
+    PendingVerification,
+    Verified,
+    Disabled,
+}
+
 /// Plays a video: shows its frames as they come, plays, pauses, seeks and
 /// changes its speed and volume. Dropping the session stops the pipeline,
 /// which silences it, and frees the texture of the frame.
@@ -57,6 +66,12 @@ pub struct VideoPlayback {
     shown: Option<Shown>,
     /// The size of the frames, known once the first comes.
     size: Option<(u32, u32)>,
+    /// Last output scale requested by the viewer, preserved across CPU fallback.
+    output_size: Option<(u32, u32)>,
+    /// Tracks whether DMA-BUF frames are pending verification, verified, or disabled.
+    dmabuf_status: DmaBufStatus,
+    /// Whether the fallback CPU player should apply `output_size` on its first frame.
+    apply_output_size_on_frame: bool,
     /// Whether it has audio to play, as the player tells. Until it does, the
     /// volume cannot be changed.
     has_audio: bool,
@@ -64,13 +79,19 @@ pub struct VideoPlayback {
     /// Reads the position while it plays. Dropping it stops that.
     refresh: Option<Task<()>>,
     /// Takes what the player tells when it wakes the session.
-    _messages: Task<()>,
+    messages: Option<Task<()>>,
 }
 
 impl VideoPlayback {
     /// Starts playing the video at `path`, from where it was left if
-    /// `resume` tells.
-    pub fn new(path: &Path, resume: Option<Resume>, cx: &mut Context<Self>) -> Self {
+    /// `resume` tells, using zero-copy DMA-BUF output when `dmabuf` is provided
+    /// and supported.
+    pub fn new(
+        path: &Path,
+        resume: Option<Resume>,
+        dmabuf: Option<&DmaBufTarget>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (position, state) = resume.map_or_else(
             || (Duration::ZERO, VideoState::new()),
             |resume| (resume.position, resume.state),
@@ -83,10 +104,11 @@ impl VideoPlayback {
             muted: state.is_muted(),
         };
         let (sender, mut receiver) = mpsc::unbounded();
-        let opened = VideoPlayer::open(path, &start, MAX_TEXTURE_SIZE, move || {
-            // Fails only once the session is gone.
-            let _ = sender.unbounded_send(());
-        });
+        let opened =
+            VideoPlayer::open_with_dmabuf(path, &start, MAX_TEXTURE_SIZE, dmabuf, move || {
+                // Fails only once the session is gone.
+                let _ = sender.unbounded_send(());
+            });
         let (player, error) = match opened {
             Ok(player) => (Some(player), None),
             Err(error) => {
@@ -110,10 +132,13 @@ impl VideoPlayback {
             duration: None,
             shown: None,
             size: None,
+            output_size: None,
+            dmabuf_status: DmaBufStatus::Verified,
+            apply_output_size_on_frame: false,
             has_audio: false,
             error,
             refresh: None,
-            _messages: messages,
+            messages: Some(messages),
         };
         this.update_refresh(cx);
         this
@@ -121,6 +146,86 @@ impl VideoPlayback {
 
     pub fn state(&self) -> &VideoState {
         &self.state
+    }
+
+    /// Whether the active player is delivering DMA-BUF frames.
+    pub fn is_dmabuf(&self) -> bool {
+        self.player.as_ref().is_some_and(VideoPlayer::is_dmabuf)
+    }
+
+    /// Whether the currently displayed DMA-BUF surface failed GPU import.
+    pub fn dmabuf_import_failed(&self) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|shown| shown.surface.dmabuf_import_failed())
+    }
+
+    /// Returns `true` once per paused DMA-BUF frame so the viewer schedules one
+    /// next-frame check to catch post-draw import failures even while paused.
+    pub fn take_dmabuf_verification_needed(&mut self) -> bool {
+        if !self.state.is_playing()
+            && self.dmabuf_status == DmaBufStatus::PendingVerification
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.surface.is_dmabuf())
+        {
+            self.dmabuf_status = DmaBufStatus::Verified;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reopens the current video on the CPU pipeline from the current playback
+    /// position and state after a DMA-BUF pipeline or renderer import failure.
+    pub fn fallback_to_cpu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.dmabuf_status == DmaBufStatus::Disabled || !self.is_dmabuf() {
+            return false;
+        }
+        let (position, state) = self.resume_point().map_or_else(
+            || (self.position, self.state.clone()),
+            |resume| (resume.position, resume.state),
+        );
+        self.dmabuf_status = DmaBufStatus::Disabled;
+        let start = VideoStart {
+            position,
+            speed: state.speed(),
+            playing: state.is_playing(),
+            volume: state.volume(),
+            muted: state.is_muted(),
+        };
+        self.player = None;
+        self.refresh = None;
+        drop(self.messages.take());
+        if let Some(shown) = self.shown.take() {
+            shown.surface.release(cx);
+        }
+        let (sender, mut receiver) = mpsc::unbounded();
+        match VideoPlayer::open(&self.path, &start, MAX_TEXTURE_SIZE, move || {
+            let _ = sender.unbounded_send(());
+        }) {
+            Ok(player) => {
+                self.player = Some(player);
+                self.apply_output_size_on_frame = self.output_size.is_some();
+                self.messages = Some(cx.spawn(async move |this, cx| {
+                    while receiver.next().await.is_some() {
+                        if this.update(cx, Self::receive).is_err() {
+                            break;
+                        }
+                    }
+                }));
+                self.update_refresh(cx);
+                cx.notify();
+            }
+            Err(error) => {
+                self.fail(
+                    format!("failed to play {}: {error:#}", self.path.display()),
+                    cx,
+                );
+            }
+        }
+        true
     }
 
     /// The frame to draw, once one is decoded.
@@ -136,6 +241,7 @@ impl VideoPlayback {
     /// Asks the player to scale frames down to `size`, or back to the natural
     /// size when `None`.
     pub fn set_output_size(&mut self, size: Option<(u32, u32)>) {
+        self.output_size = size;
         if let Some(player) = &self.player {
             player.set_output_size(size);
         }
@@ -374,20 +480,38 @@ impl VideoPlayback {
         let Some(player) = &self.player else {
             return;
         };
+        let mut dmabuf_import_failed = false;
+        let mut pipeline_failed = false;
         for event in player.take_events() {
             match event {
-                VideoEvent::Frame(frame) => self.show(frame, cx),
+                VideoEvent::Frame(frame) => dmabuf_import_failed |= self.show(frame, cx),
                 VideoEvent::Duration(duration) => self.duration = Some(duration),
                 VideoEvent::HasAudio(has_audio) => self.has_audio = has_audio,
                 VideoEvent::EndOfStream => self.reach_end(cx),
                 VideoEvent::Error(error) => {
-                    self.fail(
-                        format!("failed to play {}: {error}", self.path.display()),
-                        cx,
-                    );
+                    pipeline_failed = true;
+                    if self.dmabuf_status != DmaBufStatus::Disabled && self.is_dmabuf() {
+                        tracing::warn!(
+                            "DMA-BUF playback failed for {}, falling back to CPU: {error}",
+                            self.path.display()
+                        );
+                        self.fallback_to_cpu(cx);
+                    } else {
+                        self.fail(
+                            format!("failed to play {}: {error}", self.path.display()),
+                            cx,
+                        );
+                    }
                     break;
                 }
             }
+        }
+        if !pipeline_failed && dmabuf_import_failed {
+            tracing::warn!(
+                "DMA-BUF texture import failed for {}, falling back to CPU",
+                self.path.display()
+            );
+            self.fallback_to_cpu(cx);
         }
         cx.notify();
     }
@@ -395,7 +519,9 @@ impl VideoPlayback {
     /// Draws `frame` instead of the frame drawn before, whose texture is
     /// freed. The frames that came while the session was busy were dropped
     /// by the player before they were drawn, so they have no textures.
-    fn show(&mut self, frame: VideoFrame, cx: &mut App) {
+    ///
+    /// Returns `true` if the replaced surface was a DMA-BUF whose GPU import failed.
+    fn show(&mut self, frame: VideoFrame, cx: &mut App) -> bool {
         let natural_size = frame.natural_size();
         let position = frame.position();
         self.size = Some(natural_size);
@@ -408,14 +534,26 @@ impl VideoPlayback {
         {
             self.position = position;
         }
+        if self.apply_output_size_on_frame {
+            self.apply_output_size_on_frame = false;
+            if let Some(player) = &self.player {
+                player.set_output_size(self.output_size);
+            }
+        }
+        let mut replaced_failed = false;
         match VideoSurface::from_frame(frame) {
             Ok(surface) => {
+                if surface.is_dmabuf() && self.dmabuf_status != DmaBufStatus::Disabled {
+                    self.dmabuf_status = DmaBufStatus::PendingVerification;
+                }
                 if let Some(old) = self.shown.replace(Shown { surface, position }) {
+                    replaced_failed = old.surface.dmabuf_import_failed();
                     old.surface.release(cx);
                 }
             }
             Err(error) => tracing::warn!("{}: {error:#}", self.path.display()),
         }
+        replaced_failed
     }
 
     /// Plays again from the start if it loops, or else stops on the last
@@ -442,6 +580,7 @@ impl VideoPlayback {
     fn stop(&mut self, cx: &mut App) {
         self.player = None;
         self.refresh = None;
+        drop(self.messages.take());
         if let Some(shown) = self.shown.take() {
             shown.surface.release(cx);
         }

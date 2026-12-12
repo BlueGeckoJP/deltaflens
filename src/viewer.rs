@@ -5,10 +5,10 @@ use std::{
 };
 
 use deltaflens_core::{
-    DEFAULT_PLAYBACK_SPEED, Direction, PlaybackState, Rect, SeekDirection, VOLUME_STEP, VideoScale,
-    ViewTransform, downscaled_size, format_position, format_speed, is_supported_video, list_media,
-    neighbor_media, parse_speed, position_at, position_fraction, prefetch_images, visible_tiles,
-    volume_at,
+    DEFAULT_PLAYBACK_SPEED, Direction, DmaBufTarget, PlaybackState, Rect, SeekDirection,
+    VOLUME_STEP, VideoScale, ViewTransform, downscaled_size, format_position, format_speed,
+    is_supported_video, list_media, neighbor_media, parse_speed, position_at, position_fraction,
+    prefetch_images, visible_tiles, volume_at,
 };
 use gpui::{
     App, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Entity, FontFeatures,
@@ -162,6 +162,8 @@ pub struct Viewer {
     /// The bounds of the volume slider of a video in the last frame, to tell
     /// the volume under the mouse.
     volume_slider: Option<Bounds<Pixels>>,
+    /// Zero-copy DMA-BUF capabilities reported by the window's renderer, if any.
+    dmabuf_target: Option<DmaBufTarget>,
     /// Shows the playback speed and changes it when one is entered.
     speed_input: Entity<TextInput>,
     /// The speed `speed_input` was last set to show, to show it again once it
@@ -279,6 +281,7 @@ impl Viewer {
             video_scale_task: None,
             seek_bar: None,
             volume_slider: None,
+            dmabuf_target: crate::video_surface::dmabuf_target(window),
             speed_input,
             shown_speed: DEFAULT_PLAYBACK_SPEED,
         };
@@ -724,7 +727,8 @@ impl Viewer {
             .filter(|(key, _)| *key == self.key)
             .map(|(_, resume)| resume);
         let key = self.key.clone();
-        let playback = cx.new(|cx| VideoPlayback::new(&key.path, resume, cx));
+        let dmabuf_target = self.dmabuf_target.as_ref();
+        let playback = cx.new(|cx| VideoPlayback::new(&key.path, resume, dmabuf_target, cx));
         let subscription = cx.observe(&playback, |this, playback, cx| {
             this.on_video_changed(&playback, cx);
         });
@@ -1603,7 +1607,27 @@ impl Viewer {
 }
 
 impl Render for Viewer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_target = crate::video_surface::dmabuf_target(window);
+        if self.dmabuf_target != current_target {
+            self.dmabuf_target = current_target;
+        }
+        if let Some(video) = &self.video {
+            let playback = video.playback.clone();
+            if playback.read(cx).dmabuf_import_failed() {
+                tracing::warn!(
+                    "DMA-BUF texture import failed for {}, falling back to CPU",
+                    self.key.path.display()
+                );
+                playback.update(cx, VideoPlayback::fallback_to_cpu);
+            } else if playback.update(cx, |playback, _| playback.take_dmabuf_verification_needed())
+            {
+                let view = cx.entity().downgrade();
+                window.on_next_frame(move |_, cx| {
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                });
+            }
+        }
         let view = cx.entity();
         let dragging = matches!(self.drag, Some(Drag::Pan(_)));
         let scrubbing = matches!(self.drag, Some(Drag::Scrub));

@@ -40,6 +40,7 @@ pub use id::{PaneId, TabId};
 pub use layout::{Axis, DropZone, Layout, Side, drop_zone};
 pub use lru::LruCache;
 pub use pane::Pane;
+pub use platform::DmaBufFrame;
 pub use playback::{
     Advance, DEFAULT_PLAYBACK_SPEED, PlaybackState, PlaybackStatus, effective_delay, format_speed,
     parse_speed, scale_delay,
@@ -50,8 +51,9 @@ pub use settings::{IMAGE_CACHE_MIBS, Settings, THUMBNAIL_SIZES, ThemeChoice, Ver
 pub use tab::{Tab, TabContent};
 pub use tiles::{TileRect, cut_tiles, overview_size, tile_rects, visible_tiles};
 pub use video::{
-    DEFAULT_VOLUME, SEEK_STEP, SeekDirection, VOLUME_STEP, VideoEvent, VideoFrame, VideoPlayer,
-    VideoStart, VideoState, format_position, is_supported_media, is_supported_video, position_at,
+    DEFAULT_VOLUME, DmaBufFormat, DmaBufPixelFormat, DmaBufPlane, DmaBufTarget, SEEK_STEP,
+    SeekDirection, VOLUME_STEP, VideoEvent, VideoFrame, VideoFrameData, VideoPlayer, VideoStart,
+    VideoState, format_position, is_supported_media, is_supported_video, position_at,
     position_fraction, relative_seek, volume_at,
 };
 pub use view::{Point, Rect, Size, ViewTransform};

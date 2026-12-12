@@ -50,12 +50,13 @@ tracing = "0.1"
 # Plays videos with the GStreamer of the system, which must be installed where
 # it is built.
 gstreamer = { version = "0.25", optional = true }
-gstreamer-app = { version = "0.25", optional = true }
+gstreamer-allocators = { version = "0.25", optional = true }
+gstreamer-app = { version = "0.25", features = ["v1_24"], optional = true }
 gstreamer-audio = { version = "0.25", optional = true }
-gstreamer-video = { version = "0.25", optional = true }
+gstreamer-video = { version = "0.25", features = ["v1_24"], optional = true }
 
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
-# For `mallopt`, which glibc offers but the standard library does not.
+[target.'cfg(target_os = "linux")'.dependencies]
+# For `mallopt` (glibc) and `poll` on DMA-BUF file descriptors.
 libc = "0.2"
 
 [features]
@@ -64,6 +65,7 @@ avif = ["image/avif-native"]
 # Plays videos with GStreamer, which must be installed where it is built.
 video = [
     "dep:gstreamer",
+    "dep:gstreamer-allocators",
     "dep:gstreamer-app",
     "dep:gstreamer-audio",
     "dep:gstreamer-video",

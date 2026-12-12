@@ -45,3 +45,9 @@ opt-level = 1
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+
+[patch.crates-io]
+gpui = { git = "https://github.com/BlueGeckoJP/gpui.git", rev = "ce6f57f0f5edace48f7986404d207b9dbb89b011" }
+gpui_platform = { git = "https://github.com/BlueGeckoJP/gpui.git", rev = "ce6f57f0f5edace48f7986404d207b9dbb89b011" }
+gpui_platform_linux = { git = "https://github.com/BlueGeckoJP/gpui.git", rev = "ce6f57f0f5edace48f7986404d207b9dbb89b011" }
+gpui_renderer_wgpu = { git = "https://github.com/BlueGeckoJP/gpui.git", rev = "ce6f57f0f5edace48f7986404d207b9dbb89b011" }

@@ -26,13 +26,13 @@ use eyre::{OptionExt as _, Result, WrapErr as _, bail, eyre};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::{AppSink, AppSinkCallbacks};
 use gstreamer_audio::{StreamVolume, StreamVolumeFormat, prelude::StreamVolumeExt as _};
-use gstreamer_video::{VideoFormat, VideoFrameExt as _, VideoFrameRef, VideoInfo};
+use gstreamer_video::{VideoFormat, VideoFrameExt as _, VideoFrameRef, VideoInfo, VideoMeta};
 
 use super::{
-    VideoEvent, VideoFrame, VideoStart,
+    DmaBufTarget, VideoEvent, VideoFrame, VideoStart,
     sequencer::{Command, Seek, Sequencer},
 };
-use crate::DecodedImage;
+use crate::{DecodedImage, platform};
 
 /// What the video sinks do to the frames before their `appsink`.
 /// `videoconvertscale` converts and scales to BGRA with square pixels in a
@@ -80,6 +80,7 @@ pub(super) struct VideoSink {
     pub(super) bin: gst::Bin,
     pub(super) sink: AppSink,
     pub(super) output_caps: gst::Element,
+    dmabuf_base_caps: Option<gst::Caps>,
 }
 
 /// A video sink for `playbin3` that gives the frames to its `appsink`, which
@@ -100,7 +101,20 @@ pub(super) fn video_sink(properties: &str, threads: u32) -> Result<VideoSink> {
         bin,
         sink,
         output_caps,
+        dmabuf_base_caps: None,
     })
+}
+
+fn dmabuf_video_sink(properties: &str, dmabuf: &DmaBufTarget) -> Result<Option<VideoSink>> {
+    let Some(sink) = platform::dmabuf_video_sink(properties, dmabuf)? else {
+        return Ok(None);
+    };
+    Ok(Some(VideoSink {
+        bin: sink.bin,
+        sink: sink.sink,
+        output_caps: sink.output_caps,
+        dmabuf_base_caps: Some(sink.base_caps),
+    }))
 }
 
 /// `scaletempo`, which keeps the pitch of the audio at other speeds. Without
@@ -132,6 +146,7 @@ fn silent_audio_sink() -> Result<gst::Element> {
 pub struct VideoPlayer {
     pipeline: Pipeline,
     output_caps: gst::Element,
+    dmabuf_base_caps: Option<gst::Caps>,
     scaling: Arc<Mutex<Scaling>>,
     /// The volume of `playbin3`.
     volume: StreamVolume,
@@ -177,7 +192,25 @@ impl VideoPlayer {
         max_size: u32,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::open_inner(path, start, max_size, Box::new(wake))
+        Self::open_with_dmabuf(path, start, max_size, None, wake)
+    }
+
+    /// Opens the video at `path` and plays it from `start`, attempting zero-copy
+    /// DMA-BUF output when `dmabuf` is provided and supported, or falling back to
+    /// CPU BGRA frames otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `GStreamer` or one of the elements it needs is
+    /// missing. Errors in the file are told later as [`VideoEvent::Error`].
+    pub fn open_with_dmabuf(
+        path: &Path,
+        start: &VideoStart,
+        max_size: u32,
+        dmabuf: Option<&DmaBufTarget>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::open_inner(path, start, max_size, dmabuf, Box::new(wake))
             .wrap_err_with(|| format!("failed to play {}", path.display()))
     }
 
@@ -185,16 +218,30 @@ impl VideoPlayer {
         path: &Path,
         start: &VideoStart,
         max_size: u32,
+        dmabuf_target: Option<&DmaBufTarget>,
         wake: Box<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
         init()?;
         // A URI of a relative path is not a file.
         let uri = gst::glib::filename_to_uri(std::path::absolute(path)?, None)?;
+        let dmabuf_sink =
+            dmabuf_target.and_then(|target| match dmabuf_video_sink(APPSINK, target) {
+                Ok(sink) => sink,
+                Err(error) => {
+                    tracing::warn!("falling back to CPU video sink: {error:#}");
+                    None
+                }
+            });
         let VideoSink {
             bin: video_sink,
             sink,
             output_caps,
-        } = video_sink(APPSINK, 0)?;
+            dmabuf_base_caps,
+        } = match dmabuf_sink {
+            Some(sink) => sink,
+            None => video_sink(APPSINK, 0)?,
+        };
+        let is_dmabuf = dmabuf_base_caps.is_some();
         let builder = gst::ElementFactory::make("playbin3")
             .property("uri", uri.as_str())
             .property("video-sink", &video_sink)
@@ -217,7 +264,7 @@ impl VideoPlayer {
             wake,
         });
         let scaling = Arc::new(Mutex::new(Scaling::default()));
-        install_callbacks(&sink, max_size, &output_caps, &scaling, &mailbox);
+        install_callbacks(&sink, max_size, is_dmabuf, &output_caps, &scaling, &mailbox);
 
         let pipeline = Pipeline { playbin, sink };
         let sequencer = Arc::new(Mutex::new(Sequencer::new(start)));
@@ -227,6 +274,7 @@ impl VideoPlayer {
         let mut player = Self {
             pipeline,
             output_caps,
+            dmabuf_base_caps,
             scaling,
             volume,
             sequencer,
@@ -336,7 +384,11 @@ impl VideoPlayer {
             if target == scaling.requested {
                 return;
             }
-            let caps = match output_caps_for(target, natural.swaps_axes) {
+            let caps_result = match &self.dmabuf_base_caps {
+                Some(base_caps) => platform::dmabuf_caps_for_size(base_caps, target),
+                None => output_caps_for(target, natural.swaps_axes),
+            };
+            let caps = match caps_result {
                 Ok(caps) => caps,
                 Err(error) => {
                     tracing::warn!("invalid video output size {target:?}: {error:#}");
@@ -353,6 +405,12 @@ impl VideoPlayer {
         if let Some(position) = last_position.or_else(|| self.position()) {
             self.run(|sequencer| sequencer.refresh_at(position));
         }
+    }
+
+    /// Whether this player is delivering zero-copy DMA-BUF frames.
+    #[must_use]
+    pub fn is_dmabuf(&self) -> bool {
+        self.dmabuf_base_caps.is_some()
     }
 
     /// Where the video is, if the pipeline knows.
@@ -539,6 +597,7 @@ fn detect_swaps_axes(output_caps: &gst::Element, width: u32, height: u32) -> boo
 fn install_callbacks(
     sink: &AppSink,
     max_size: u32,
+    dmabuf: bool,
     output_caps: &gst::Element,
     scaling: &Arc<Mutex<Scaling>>,
     mailbox: &Arc<Mailbox>,
@@ -549,16 +608,21 @@ fn install_callbacks(
         let scaling = scaling.clone();
         move |sink: &AppSink| deliver(sink, pull(sink), max_size, &output_caps, &scaling, &mailbox)
     };
-    sink.set_callbacks(
-        AppSinkCallbacks::builder()
-            .new_sample(make_callback(AppSink::pull_sample))
-            .new_preroll(make_callback(AppSink::pull_preroll))
-            .build(),
-    );
+    let mut builder = AppSinkCallbacks::builder()
+        .new_sample(make_callback(AppSink::pull_sample))
+        .new_preroll(make_callback(AppSink::pull_preroll));
+    if dmabuf {
+        builder = builder.propose_allocation(|_sink, query| {
+            query.add_allocation_meta::<VideoMeta>(None);
+            true
+        });
+    }
+    sink.set_callbacks(builder.build());
 }
 
-/// Copies the frame of `sample` for the UI. A frame that cannot be shown
-/// stops the pipeline with an error, which the bus tells.
+/// Copies the frame of `sample` for the UI (or wraps its DMA-BUF handle without
+/// copying). A frame that cannot be shown stops the pipeline with an error,
+/// which the bus tells.
 fn deliver(
     sink: &AppSink,
     sample: Result<gst::Sample, gst::glib::BoolError>,
@@ -569,6 +633,41 @@ fn deliver(
 ) -> Result<gst::FlowSuccess, gst::FlowError> {
     // Fails only while flushing or at the end.
     let sample = sample.map_err(|_| gst::FlowError::Eos)?;
+    if platform::is_dmabuf_sample(&sample) {
+        return match platform::extract_dmabuf_frame(sample, max_size) {
+            Ok((dmabuf_frame, position)) => {
+                let natural = {
+                    let mut scaling = scaling.lock().unwrap_or_else(PoisonError::into_inner);
+                    if position.is_some() {
+                        scaling.last_position = position;
+                    }
+                    if scaling.ever_scaled
+                        && let Some(natural) = scaling.natural
+                    {
+                        natural
+                    } else {
+                        let measured = NaturalSize {
+                            width: dmabuf_frame.width(),
+                            height: dmabuf_frame.height(),
+                            swaps_axes: false,
+                        };
+                        scaling.natural = Some(measured);
+                        measured
+                    }
+                };
+                mailbox.post(VideoEvent::Frame(VideoFrame::from_dmabuf(
+                    dmabuf_frame,
+                    (natural.width, natural.height),
+                    position,
+                )));
+                Ok(gst::FlowSuccess::Ok)
+            }
+            Err(error) => {
+                gst::element_error!(sink, gst::StreamError::Format, ("{error:#}"));
+                Err(gst::FlowError::Error)
+            }
+        };
+    }
     match copy_frame(&sample, max_size) {
         Ok(CopiedFrame { image, position }) => {
             let natural = {
@@ -601,6 +700,18 @@ fn deliver(
     }
 }
 
+fn sample_position(sample: &gst::Sample, buffer: &gst::BufferRef) -> Option<Duration> {
+    buffer
+        .pts()
+        .and_then(|pts| {
+            sample
+                .segment()?
+                .downcast_ref::<gst::ClockTime>()?
+                .to_stream_time(pts)
+        })
+        .map(Duration::from)
+}
+
 /// Pixels and stream timestamp extracted from a `GStreamer` sample.
 pub(super) struct CopiedFrame {
     pub(super) image: DecodedImage,
@@ -631,15 +742,10 @@ pub(super) fn copy_frame(sample: &gst::Sample, max_size: u32) -> Result<CopiedFr
         .ok_or_eyre("the frame has no rows")?;
     let data = frame.plane_data(0)?;
     let pixels = copy_bgra_rows(data, width, height, stride)?;
-    let position = buffer.pts().and_then(|pts| {
-        sample
-            .segment()?
-            .downcast_ref::<gst::ClockTime>()?
-            .to_stream_time(pts)
-    });
+    let position = sample_position(sample, buffer);
     Ok(CopiedFrame {
         image: DecodedImage::new(width, height, pixels),
-        position: position.map(Duration::from),
+        position,
     })
 }
 
@@ -831,6 +937,7 @@ mod tests {
 
     use gstreamer_audio::{AudioFormat, AudioInfo};
 
+    use super::super::DmaBufPixelFormat;
     use super::*;
 
     const RED: [u8; 4] = [0, 0, 255, 255];
@@ -869,6 +976,25 @@ mod tests {
     impl Session {
         fn open(name: &str, start: VideoStart) -> Self {
             Self::try_open(name, start, MAX_SIZE).unwrap()
+        }
+
+        fn open_with_dmabuf(name: &str, start: VideoStart, dmabuf: Option<&DmaBufTarget>) -> Self {
+            let (sender, woken) = mpsc::channel();
+            let player = VideoPlayer::open_with_dmabuf(
+                &fixture(name),
+                &start,
+                MAX_SIZE,
+                dmabuf,
+                move || {
+                    let _ = sender.send(());
+                },
+            )
+            .unwrap();
+            Self {
+                player,
+                woken,
+                taken: RefCell::default(),
+            }
         }
 
         fn try_open(name: &str, start: VideoStart, max_size: u32) -> Result<Self> {
@@ -982,7 +1108,7 @@ mod tests {
         );
         let last = session.frame_from(secs(2.5));
         assert_close(pixel(last.image(), 8, 4), BLUE);
-        session.wait_for(|event| (event == VideoEvent::EndOfStream).then_some(()));
+        session.wait_for(|event| matches!(event, VideoEvent::EndOfStream).then_some(()));
     }
 
     #[test]
@@ -1036,7 +1162,7 @@ mod tests {
         session.player.set_speed(16.0);
         session.player.play();
         let started = Instant::now();
-        session.wait_for(|event| (event == VideoEvent::EndOfStream).then_some(()));
+        session.wait_for(|event| matches!(event, VideoEvent::EndOfStream).then_some(()));
         // Three seconds at 16 times the speed.
         assert!(started.elapsed() < secs(2.0), "{:?}", started.elapsed());
     }
@@ -1050,7 +1176,7 @@ mod tests {
 
     impl Session {
         fn end(&self) {
-            self.wait_for(|event| (event == VideoEvent::EndOfStream).then_some(()));
+            self.wait_for(|event| matches!(event, VideoEvent::EndOfStream).then_some(()));
         }
 
         /// Waits until it has prerolled, after which the duration is told.
@@ -1192,7 +1318,12 @@ mod tests {
         thread::sleep(Duration::from_millis(700));
         let mut events: Vec<_> = session.taken.borrow_mut().drain(..).collect();
         events.extend(session.player.take_events());
-        assert!(!events.contains(&VideoEvent::EndOfStream), "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, VideoEvent::EndOfStream)),
+            "{events:?}"
+        );
     }
 
     impl Session {
@@ -1476,6 +1607,7 @@ mod tests {
             bin: video_sink,
             sink,
             output_caps,
+            ..
         } = video_sink("sync=false max-buffers=2 drop=false", 1).unwrap();
 
         let (sender, woken) = mpsc::channel();
@@ -1486,7 +1618,7 @@ mod tests {
             }),
         });
         let scaling = Arc::new(Mutex::new(Scaling::default()));
-        install_callbacks(&sink, MAX_SIZE, &output_caps, &scaling, &mailbox);
+        install_callbacks(&sink, MAX_SIZE, false, &output_caps, &scaling, &mailbox);
 
         let pipeline = gst::Pipeline::new();
         pipeline
@@ -1634,5 +1766,194 @@ mod tests {
             (unrotated_info.width(), unrotated_info.height()),
             (720, 1280)
         );
+    }
+
+    #[test]
+    fn dmabuf_caps_negotiation_and_invalid_modifier_filtering() {
+        use super::super::DmaBufFormat;
+        use std::path::PathBuf;
+
+        init().unwrap();
+        assert_eq!(
+            DmaBufPixelFormat::from_drm_fourcc(DmaBufPixelFormat::FOURCC_AR24),
+            Some(DmaBufPixelFormat::Bgra8Unorm)
+        );
+        assert_eq!(
+            DmaBufPixelFormat::from_drm_fourcc(DmaBufPixelFormat::FOURCC_XR24),
+            Some(DmaBufPixelFormat::Bgrx8Unorm)
+        );
+        assert_eq!(
+            DmaBufPixelFormat::from_drm_fourcc(DmaBufPixelFormat::FOURCC_AB24),
+            Some(DmaBufPixelFormat::Rgba8Unorm)
+        );
+        assert_eq!(
+            DmaBufPixelFormat::from_drm_fourcc(DmaBufPixelFormat::FOURCC_XB24),
+            Some(DmaBufPixelFormat::Rgbx8Unorm)
+        );
+        assert_eq!(DmaBufPixelFormat::from_drm_fourcc(0), None);
+
+        assert!(
+            platform::dmabuf_caps_for_element(
+                "nonexistent-va-element",
+                &[DmaBufFormat {
+                    fourcc: DmaBufPixelFormat::FOURCC_AR24,
+                    modifier: 0,
+                }]
+            )
+            .is_none()
+        );
+        assert_eq!(
+            platform::va_postproc_for_render_node(Some(Path::new(
+                "/dev/dri/nonexistentRenderNode"
+            ))),
+            None
+        );
+
+        let mut render_nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("renderD"))
+            })
+            .collect();
+        render_nodes.sort();
+        let Some((_render_node, postproc)) = platform::va_postproc_for_render_node(None)
+            .map(|elem| (None, elem))
+            .or_else(|| {
+                render_nodes.into_iter().find_map(|node| {
+                    let elem = platform::va_postproc_for_render_node(Some(&node))?;
+                    Some((Some(node), elem))
+                })
+            })
+        else {
+            return;
+        };
+        assert!(
+            platform::dmabuf_caps_for_element(
+                &postproc,
+                &[
+                    DmaBufFormat {
+                        fourcc: 0,
+                        modifier: 0,
+                    },
+                    DmaBufFormat {
+                        fourcc: DmaBufPixelFormat::FOURCC_AR24,
+                        modifier: platform::DRM_FORMAT_MOD_INVALID,
+                    },
+                ],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn dmabuf_playback_delivers_zero_copy_frames_and_falls_back_when_unsupported() {
+        use super::super::{DmaBufFormat, VideoFrameData};
+        use std::path::PathBuf;
+
+        init().unwrap();
+        // Unsupported modifier forces CPU fallback cleanly.
+        let unsupported = DmaBufTarget {
+            render_node: None,
+            formats: vec![DmaBufFormat {
+                fourcc: DmaBufPixelFormat::FOURCC_AR24,
+                modifier: platform::DRM_FORMAT_MOD_INVALID,
+            }],
+        };
+        let cpu_session = Session::open_with_dmabuf("rgb-16x8.webm", paused(), Some(&unsupported));
+        assert!(!cpu_session.player.is_dmabuf());
+        let cpu_frame = cpu_session.frame();
+        assert!(!cpu_frame.is_dmabuf());
+        assert_eq!((cpu_frame.width(), cpu_frame.height()), (16, 8));
+
+        let mut render_nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("renderD"))
+            })
+            .collect();
+        render_nodes.sort();
+        let Some((render_node, postproc)) = platform::va_postproc_for_render_node(None)
+            .map(|elem| (None, elem))
+            .or_else(|| {
+                render_nodes.into_iter().find_map(|node| {
+                    let elem = platform::va_postproc_for_render_node(Some(&node))?;
+                    Some((Some(node), elem))
+                })
+            })
+        else {
+            return;
+        };
+        let Some(factory) = gst::ElementFactory::find(&postproc) else {
+            return;
+        };
+        let Some(src_template) = factory
+            .static_pad_templates()
+            .into_iter()
+            .find(|template| template.name_template() == "src")
+        else {
+            return;
+        };
+        let template_caps = src_template.caps();
+        let mut formats = Vec::new();
+        for structure in template_caps.iter() {
+            if let Ok(list) = structure.get::<gst::List>("drm-format") {
+                for value in list.iter() {
+                    if let Ok(spec) = value.get::<&str>()
+                        && let Ok((fourcc, modifier)) =
+                            gstreamer_video::dma_drm_fourcc_from_str(spec)
+                        && DmaBufPixelFormat::from_drm_fourcc(fourcc).is_some()
+                    {
+                        formats.push(DmaBufFormat { fourcc, modifier });
+                    }
+                }
+            } else if let Ok(spec) = structure.get::<&str>("drm-format")
+                && let Ok((fourcc, modifier)) = gstreamer_video::dma_drm_fourcc_from_str(spec)
+                && DmaBufPixelFormat::from_drm_fourcc(fourcc).is_some()
+            {
+                formats.push(DmaBufFormat { fourcc, modifier });
+            }
+        }
+        if formats.is_empty() {
+            return;
+        }
+        let target = DmaBufTarget {
+            render_node,
+            formats,
+        };
+        let dmabuf_session =
+            Session::open_with_dmabuf("rotate-90-16x8.mp4", paused(), Some(&target));
+        assert!(dmabuf_session.player.is_dmabuf());
+        let frame = dmabuf_session.frame();
+        assert!(frame.is_dmabuf());
+        assert_eq!((frame.width(), frame.height()), (8, 16));
+        assert_eq!(frame.natural_size(), (8, 16));
+        let VideoFrameData::DmaBuf(dmabuf_frame) = frame.into_data() else {
+            panic!("expected DMA-BUF frame");
+        };
+        assert!(dmabuf_frame.stride() >= 8 * 4);
+
+        dmabuf_session.player.set_output_size(Some((4, 8)));
+        let scaled = dmabuf_session.frame();
+        assert!(scaled.is_dmabuf());
+        assert_eq!((scaled.width(), scaled.height()), (4, 8));
+        assert_eq!(scaled.natural_size(), (8, 16));
+
+        dmabuf_session.player.set_output_size(None);
+        let restored = dmabuf_session.frame();
+        assert!(restored.is_dmabuf());
+        assert_eq!((restored.width(), restored.height()), (8, 16));
+        assert_eq!(restored.natural_size(), (8, 16));
     }
 }

@@ -13,7 +13,10 @@ mod sequencer;
 #[cfg(feature = "video")]
 mod thumbnail;
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[cfg(not(feature = "video"))]
 pub use self::disabled::VideoPlayer;
@@ -25,6 +28,7 @@ pub use self::player::VideoPlayer;
 pub(crate) use self::thumbnail::thumbnail_frame;
 use crate::{
     DEFAULT_PLAYBACK_SPEED, DecodedImage, PlaybackStatus, is_supported_image,
+    platform::DmaBufFrame,
     playback::{PLAYBACK_SPEED_RANGE, faster_preset, slower_preset},
 };
 
@@ -187,11 +191,86 @@ impl Default for VideoStart {
     }
 }
 
-/// A decoded frame of a video.
+/// A DRM fourcc and modifier pair accepted for zero-copy DMA-BUF output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DmaBufFormat {
+    pub fourcc: u32,
+    pub modifier: u64,
+}
+
+/// Capabilities of the active GPU renderer for zero-copy DMA-BUF video playback.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmaBufTarget {
+    pub render_node: Option<PathBuf>,
+    pub formats: Vec<DmaBufFormat>,
+}
+
+/// Layout metadata for a single-plane DMA-BUF frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DmaBufPlane {
+    pub width: u32,
+    pub height: u32,
+    pub format: DmaBufPixelFormat,
+    pub drm_modifier: u64,
+    pub stride: u64,
+    pub offset: u64,
+}
+
+/// Pixel layout of a single-plane DMA-BUF frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DmaBufPixelFormat {
+    Bgra8Unorm,
+    Bgrx8Unorm,
+    Rgba8Unorm,
+    Rgbx8Unorm,
+}
+
+impl DmaBufPixelFormat {
+    pub(crate) const FOURCC_AR24: u32 = u32::from_le_bytes(*b"AR24");
+    pub(crate) const FOURCC_XR24: u32 = u32::from_le_bytes(*b"XR24");
+    pub(crate) const FOURCC_AB24: u32 = u32::from_le_bytes(*b"AB24");
+    pub(crate) const FOURCC_XB24: u32 = u32::from_le_bytes(*b"XB24");
+
+    /// Converts a DRM fourcc code into the matching pixel format, if supported.
+    #[must_use]
+    pub const fn from_drm_fourcc(fourcc: u32) -> Option<Self> {
+        match fourcc {
+            Self::FOURCC_AR24 => Some(Self::Bgra8Unorm),
+            Self::FOURCC_XR24 => Some(Self::Bgrx8Unorm),
+            Self::FOURCC_AB24 => Some(Self::Rgba8Unorm),
+            Self::FOURCC_XB24 => Some(Self::Rgbx8Unorm),
+            _ => None,
+        }
+    }
+
+    /// Priority rank when choosing among formats offered by the renderer,
+    /// preferring opaque BGRX/RGBX (`XR24`/`XB24`) before alpha-bearing variants.
+    #[cfg(feature = "video")]
+    pub(crate) const fn preference_rank(fourcc: u32) -> u8 {
+        match fourcc {
+            Self::FOURCC_XR24 => 0,
+            Self::FOURCC_XB24 => 1,
+            Self::FOURCC_AR24 => 2,
+            Self::FOURCC_AB24 => 3,
+            _ => u8::MAX,
+        }
+    }
+}
+
+/// The backing storage of a [`VideoFrame`].
+#[derive(Debug)]
+pub enum VideoFrameData {
+    /// Upright BGRA pixels in CPU memory.
+    Cpu(DecodedImage),
+    /// Zero-copy single-plane DMA-BUF handle.
+    DmaBuf(DmaBufFrame),
+}
+
+/// A decoded frame of a video.
+#[derive(Debug)]
 pub struct VideoFrame {
-    /// Upright, with square pixels, possibly scaled down for display.
-    image: DecodedImage,
+    /// Upright, with square pixels, possibly scaled down for display when CPU-backed.
+    data: VideoFrameData,
     /// The upright, square-pixel size of the video before output scaling.
     natural_size: (u32, u32),
     /// Where it is in the video, if the stream tells.
@@ -206,22 +285,41 @@ impl VideoFrame {
         position: Option<Duration>,
     ) -> Self {
         Self {
-            image,
+            data: VideoFrameData::Cpu(image),
             natural_size,
             position,
         }
     }
 
-    /// The width of this frame's pixel buffer.
-    #[must_use]
-    pub fn width(&self) -> u32 {
-        self.image.width()
+    #[cfg(feature = "video")]
+    pub(crate) fn from_dmabuf(
+        frame: DmaBufFrame,
+        natural_size: (u32, u32),
+        position: Option<Duration>,
+    ) -> Self {
+        Self {
+            data: VideoFrameData::DmaBuf(frame),
+            natural_size,
+            position,
+        }
     }
 
-    /// The height of this frame's pixel buffer.
+    /// The width of this frame's pixel buffer or DMA-BUF surface.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        match &self.data {
+            VideoFrameData::Cpu(image) => image.width(),
+            VideoFrameData::DmaBuf(frame) => frame.width(),
+        }
+    }
+
+    /// The height of this frame's pixel buffer or DMA-BUF surface.
     #[must_use]
     pub fn height(&self) -> u32 {
-        self.image.height()
+        match &self.data {
+            VideoFrameData::Cpu(image) => image.height(),
+            VideoFrameData::DmaBuf(frame) => frame.height(),
+        }
     }
 
     /// The upright, square-pixel size of the video before output scaling.
@@ -236,22 +334,34 @@ impl VideoFrame {
         self.position
     }
 
-    /// The decoded BGRA pixels of this frame.
+    /// Whether this frame is backed by a zero-copy DMA-BUF surface.
+    #[must_use]
+    pub fn is_dmabuf(&self) -> bool {
+        match &self.data {
+            VideoFrameData::Cpu(_) => false,
+            VideoFrameData::DmaBuf(_) => true,
+        }
+    }
+
+    /// The decoded BGRA pixels of a CPU-backed frame in tests.
     #[cfg(all(test, feature = "video"))]
     #[must_use]
     pub(crate) fn image(&self) -> &DecodedImage {
-        &self.image
+        match &self.data {
+            VideoFrameData::Cpu(image) => image,
+            VideoFrameData::DmaBuf(_) => panic!("expected CPU frame, got DMA-BUF frame"),
+        }
     }
 
-    /// Takes the decoded BGRA pixels of this frame.
+    /// Takes the frame's backing data.
     #[must_use]
-    pub fn into_image(self) -> DecodedImage {
-        self.image
+    pub fn into_data(self) -> VideoFrameData {
+        self.data
     }
 }
 
 /// What a [`VideoPlayer`] tells.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum VideoEvent {
     /// The frame to show now: while playing, or after a seek or a step. Only
     /// the latest frame is kept until it is taken.

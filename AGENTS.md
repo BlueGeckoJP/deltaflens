@@ -48,7 +48,7 @@ cargo test --workspace --features avif
 
 ## Video
 
-動画は Cargo の feature `video` を有効にしたときだけ開ける。再生には GStreamer（1.22 以上、`videoconvertscale` 要素を含む）を使うので、ビルドする環境に GStreamer の開発用のパッケージを入れる（pkg-config で見つかる必要がある）。動かす環境とテストする環境には、`playbin3` などの要素と、コンテナーやコーデックのプラグインも入れる。
+動画は Cargo の feature `video` を有効にしたときだけ開ける。再生には GStreamer（1.24 以上、`videoconvertscale` 要素および DMA-DRM ネゴシエーションを含む）を使うので、ビルドする環境に GStreamer の開発用のパッケージを入れる（pkg-config で見つかる必要がある）。動かす環境とテストする環境には、`playbin3` などの要素と、コンテナーやコーデックのプラグインも入れる。
 
 - Debian / Ubuntu: `libgstreamer1.0-dev`、`libgstreamer-plugins-base1.0-dev`。プラグインは `gstreamer1.0-plugins-base`、`gstreamer1.0-plugins-good`、`gstreamer1.0-libav`
 - Arch: `gstreamer`、`gst-plugins-base`。プラグインは `gst-plugins-good`、`gst-libav`

@@ -1,7 +1,10 @@
 //! Linux, following the freedesktop standards.
 
+mod dmabuf;
 mod instance;
 mod thumbnail_cache;
+
+pub use self::dmabuf::*;
 
 use std::{
     ffi::{OsStr, OsString},
