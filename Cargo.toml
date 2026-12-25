@@ -43,6 +43,11 @@ opt-level = 3
 [profile.dev.package.deltaflens-core]
 opt-level = 1
 
+# ThinLTO enables cross-crate optimization across the image decoding and UI
+# crates without the link-time cost of fat LTO.
+[profile.release]
+lto = "thin"
+
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 
