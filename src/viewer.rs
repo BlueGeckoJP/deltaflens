@@ -27,7 +27,10 @@ use crate::{
     text_input::{TextInput, TextInputEvent},
     theme::{Theme, theme},
     video_playback::{self, VideoPlayback},
-    workspace_view::{NextImage, PreviousImage, ResetView, SplitDown, SplitRight, TogglePlayback},
+    workspace_view::{
+        CloneTab, CloseTab, NextImage, PreviousImage, ResetView, SplitDown, SplitRight,
+        TogglePlayback,
+    },
 };
 
 /// How much one wheel notch zooms.
@@ -1184,8 +1187,11 @@ impl Viewer {
                 },
             )
             .separator()
+            .action("Clone tab", CloneTab, true, window)
             .action("Split right", SplitRight, true, window)
-            .action("Split down", SplitDown, true, window);
+            .action("Split down", SplitDown, true, window)
+            .separator()
+            .action("Close tab", CloseTab, true, window);
         self.context_menu
             .update(cx, |context_menu, cx| context_menu.show(menu, cx));
     }

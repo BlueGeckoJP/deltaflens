@@ -35,6 +35,7 @@ actions!(
         Open,
         NewTab,
         CloseTab,
+        CloneTab,
         ActivateNextTab,
         ActivatePreviousTab,
         ResetView,
@@ -1250,6 +1251,16 @@ impl WorkspaceView {
         }
     }
 
+    fn clone_active_tab(&mut self, _: &CloneTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab_id) = self
+            .active_tab()
+            .filter(|tab| *tab.content() != TabContent::Settings)
+            .map(Tab::id)
+        {
+            self.clone_tab(tab_id, window, cx);
+        }
+    }
+
     fn activate_next_tab(&mut self, _: &ActivateNextTab, _: &mut Window, cx: &mut Context<Self>) {
         if let Ok(pane) = self.workspace.pane_mut(self.workspace.focused_pane()) {
             pane.activate_next_tab();
@@ -2043,6 +2054,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(Self::toggle_destination))
             .on_action(cx.listener(Self::close_active_tab))
+            .on_action(cx.listener(Self::clone_active_tab))
             .on_action(cx.listener(Self::activate_next_tab))
             .on_action(cx.listener(Self::activate_previous_tab))
             .on_action(cx.listener(Self::reset_view))
