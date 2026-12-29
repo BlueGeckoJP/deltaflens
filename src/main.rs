@@ -40,15 +40,27 @@ use crate::workspace_view::{
 
 actions!(deltaflens, [Quit]);
 
-/// An image viewer centered on JPEG XL.
+/// A fast, split-pane image explorer and viewer.
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
-    /// Image, video or folder to open. Without it, the last session is restored, or
-    /// else the working directory is opened. If deltaflens is running, it is
-    /// opened there instead.
+    /// Image, video or folder to open. Kept for compatibility; positional
+    /// paths work the same way.
     #[arg(long, value_name = "PATH")]
-    open: Option<PathBuf>,
+    open: Vec<PathBuf>,
+
+    /// Images, videos or folders to open. Without any, the last session is
+    /// restored, or else the working directory is opened. If deltaflens is
+    /// running, they are opened there instead.
+    #[arg(value_name = "PATH")]
+    paths: Vec<PathBuf>,
+}
+
+impl Args {
+    fn into_paths(mut self) -> Vec<PathBuf> {
+        self.open.extend(self.paths);
+        self.open
+    }
 }
 
 fn main() -> Result<()> {
@@ -59,10 +71,12 @@ fn main() -> Result<()> {
         .init();
     platform::return_large_allocations_to_the_system();
     // Relative paths would mean another folder to a running instance.
-    let open = args
-        .open
-        .map(|path| std::path::absolute(&path).unwrap_or(path));
-    let Start::Own(listener) = claim_instance(open.as_slice()) else {
+    let paths: Vec<PathBuf> = args
+        .into_paths()
+        .into_iter()
+        .map(|path| std::path::absolute(&path).unwrap_or(path))
+        .collect();
+    let Start::Own(listener) = claim_instance(&paths) else {
         return Ok(());
     };
 
@@ -92,18 +106,24 @@ fn main() -> Result<()> {
             // The margin around the window that holds the shadow must be
             // see-through. On X11 an opaque window paints it black.
             window_background: WindowBackgroundAppearance::Transparent,
+            app_id: Some(workspace_view::APP_NAME.into()),
             ..Default::default()
         };
         let open_window = cx.open_window(options, |window, cx| {
             cx.new(|cx| {
                 let mut view = WorkspaceView::new(window, cx);
                 let restored = view.restore_session(window, cx);
-                // A new session starts in the working directory.
-                let path = open.or_else(|| (!restored).then(workspace_view::default_dir).flatten());
-                if let Some(path) = path {
-                    view.open_path(path, window, cx);
+                if !paths.is_empty() {
+                    for path in paths {
+                        view.open_path(path, window, cx);
+                    }
                 } else if !restored {
-                    tracing::error!("no folder to open: the working directory is unknown");
+                    // A new session starts in the working directory.
+                    if let Some(dir) = workspace_view::default_dir() {
+                        view.open_path(dir, window, cx);
+                    } else {
+                        tracing::error!("no folder to open: the working directory is unknown");
+                    }
                 }
                 view
             })
@@ -250,13 +270,13 @@ mod tests {
     #[test]
     fn open_takes_a_path() {
         let args = Args::try_parse_from(["deltaflens", "--open", "a b.png"]).unwrap();
-        assert_eq!(args.open, Some(PathBuf::from("a b.png")));
+        assert_eq!(args.into_paths(), vec![PathBuf::from("a b.png")]);
     }
 
     #[test]
     fn open_is_optional() {
         let args = Args::try_parse_from(["deltaflens"]).unwrap();
-        assert_eq!(args.open, None);
+        assert_eq!(args.into_paths(), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -265,8 +285,39 @@ mod tests {
     }
 
     #[test]
-    fn positional_path_is_rejected() {
-        assert!(Args::try_parse_from(["deltaflens", "a.png"]).is_err());
+    fn positional_paths_are_accepted() {
+        let single = Args::try_parse_from(["deltaflens", "a.png"]).unwrap();
+        assert_eq!(single.into_paths(), vec![PathBuf::from("a.png")]);
+
+        let multiple = Args::try_parse_from(["deltaflens", "a.png", "b.jxl"]).unwrap();
+        assert_eq!(
+            multiple.into_paths(),
+            vec![PathBuf::from("a.png"), PathBuf::from("b.jxl")]
+        );
+    }
+
+    #[test]
+    fn open_and_positional_paths_can_be_combined() {
+        let args = Args::try_parse_from(["deltaflens", "--open", "a.png", "b.jxl"]).unwrap();
+        assert_eq!(
+            args.into_paths(),
+            vec![PathBuf::from("a.png"), PathBuf::from("b.jxl")]
+        );
+    }
+
+    #[test]
+    fn double_dash_handles_empty_and_dash_prefixed_paths() {
+        let empty = Args::try_parse_from(["deltaflens", "--"]).unwrap();
+        assert_eq!(empty.into_paths(), Vec::<PathBuf>::new());
+
+        let dash_prefixed = Args::try_parse_from(["deltaflens", "--", "-a.png"]).unwrap();
+        assert_eq!(dash_prefixed.into_paths(), vec![PathBuf::from("-a.png")]);
+
+        let multiple = Args::try_parse_from(["deltaflens", "--", "a b.png", "c.jxl"]).unwrap();
+        assert_eq!(
+            multiple.into_paths(),
+            vec![PathBuf::from("a b.png"), PathBuf::from("c.jxl")]
+        );
     }
 
     /// The actions that `keystroke` dispatches where the focused element is
