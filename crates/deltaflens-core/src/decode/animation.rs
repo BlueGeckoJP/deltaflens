@@ -469,6 +469,8 @@ mod tests {
             "red-3x2.webp",
             "red-3x2.jxl",
             "red-3x2.gif",
+            "rgba-16x16.icns",
+            "rle-16x16.icns",
             "orientation-6.jxl",
             "README.md",
         ] {

@@ -93,6 +93,13 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_decodes_icns() {
+        let image = thumbnail(&fixture("rle-128x128.icns"), 32).unwrap();
+        assert_eq!((image.width(), image.height()), (32, 32));
+        assert_eq!(image.pixels().as_chunks::<4>().0[0], [0, 0, 255, 128]);
+    }
+
+    #[test]
     fn thumbnail_is_converted_to_srgb() {
         // The red of sRGB in Display P3, with a Display P3 profile.
         let image = thumbnail(&fixture("p3-red-8x8.png"), 4).unwrap();

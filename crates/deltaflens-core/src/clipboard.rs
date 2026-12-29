@@ -105,6 +105,15 @@ mod tests {
     }
 
     #[test]
+    fn icns_is_encoded_as_png_for_clipboard() {
+        let png = png_for_clipboard(&fixture("rle-16x16.icns")).unwrap();
+        assert!(png.starts_with(&PNG_SIGNATURE));
+        let image = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (16, 16));
+        assert_eq!(image.get_pixel(0, 0).0, [10, 20, 30, 255]);
+    }
+
+    #[test]
     fn short_file_is_not_taken_for_png() {
         let dir = TempDir::with_files("clipboard-short", &["empty.png"]);
         assert!(png_for_clipboard(&dir.path().join("empty.png")).is_err());

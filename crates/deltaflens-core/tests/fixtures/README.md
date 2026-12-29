@@ -401,3 +401,67 @@ head -c 300 rgb-16x8.webm > truncated.webm
 ffmpeg -f lavfi -i "anullsrc=r=48000:cl=mono" -t 0.5 -c:a libopus -b:a 6k -fflags +bitexact \
     audio-only.webm
 ```
+
+## ICNS
+
+Made with the `icns` crate 0.3.1:
+
+```rust
+use std::{fs::File, io::BufWriter, path::Path};
+
+use icns::{IconFamily, IconType, Image, PixelFormat};
+
+fn write_family(path: &Path, family: &IconFamily) {
+    let file = BufWriter::new(File::create(path).unwrap());
+    family.write(file).unwrap();
+}
+
+fn rgba_image(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Image {
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            data.extend_from_slice(&pixel(x, y));
+        }
+    }
+    Image::from_data(PixelFormat::RGBA, width, height, data).unwrap()
+}
+
+// rgba-16x16.icns: PNG (`icp4`), left half opaque red, right half half-transparent blue.
+let rgba16 = rgba_image(16, 16, |x, _| {
+    if x < 8 { [255, 0, 0, 255] } else { [0, 0, 255, 128] }
+});
+let mut family = IconFamily::new();
+family.add_icon_with_type(&rgba16, IconType::RGBA32_16x16).unwrap();
+write_family(Path::new("rgba-16x16.icns"), &family);
+
+// rle-16x16.icns: RLE (`is32`) + 8-bit mask (`s8mk`).
+let rle16 = rgba_image(16, 16, |x, y| match (x, y) {
+    (0, 0) => [10, 20, 30, 255],
+    (1, 0) => [40, 50, 60, 128],
+    (2, 0) => [70, 80, 90, 0],
+    _ => [255, 0, 0, 200],
+});
+let mut family = IconFamily::new();
+family.add_icon_with_type(&rle16, IconType::RGB24_16x16).unwrap();
+write_family(Path::new("rle-16x16.icns"), &family);
+
+// rle-128x128.icns: RLE (`it32`, with leading 4 zero bytes) + 8-bit mask (`t8mk`).
+let rle128 = rgba_image(128, 128, |_, _| [255, 0, 0, 128]);
+let mut family = IconFamily::new();
+family.add_icon_with_type(&rle128, IconType::RGB24_128x128).unwrap();
+write_family(Path::new("rle-128x128.icns"), &family);
+
+// multi-size.icns: green 16x16 RLE (`is32`/`s8mk`) and blue 32x32 PNG (`icp5`).
+let small = rgba_image(16, 16, |_, _| [0, 255, 0, 255]);
+let large = rgba_image(32, 32, |_, _| [0, 0, 255, 255]);
+let mut family = IconFamily::new();
+family.add_icon_with_type(&small, IconType::RGB24_16x16).unwrap();
+family.add_icon_with_type(&large, IconType::RGBA32_32x32).unwrap();
+write_family(Path::new("multi-size.icns"), &family);
+```
+
+```sh
+# An ICNS file with a misleading extension, and a truncated copy.
+cp rgba-16x16.icns icns-named.png
+head -c 20 rgba-16x16.icns > truncated.icns
+```

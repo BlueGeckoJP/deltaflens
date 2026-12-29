@@ -1,10 +1,14 @@
 mod animation;
 mod color;
 mod encode;
+mod icns;
 mod jxl;
 mod thumbnail;
 
-use std::path::Path;
+use std::{
+    io::{BufRead, Seek},
+    path::Path,
+};
 
 use eyre::{Result, WrapErr};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
@@ -90,7 +94,18 @@ fn decode_inner(path: &Path) -> Result<DecodedImage> {
     if jxl::is_jxl(path)? {
         return jxl::decode(path);
     }
-    let mut reader = ImageReader::open(path)?.with_guessed_format()?;
+    if icns::is_icns(path)? {
+        return icns::decode(path);
+    }
+    decode_with_image(ImageReader::open(path)?.with_guessed_format()?, path)
+}
+
+/// Decodes an image through `image`, applying its orientation and converting
+/// it to sRGB from its ICC profile.
+pub(super) fn decode_with_image<R: BufRead + Seek>(
+    mut reader: ImageReader<R>,
+    path: &Path,
+) -> Result<DecodedImage> {
     reader.limits(limits());
     let mut decoder = reader.into_decoder()?;
     // `ImageReader::decode` checks this, but `into_decoder` does not.
@@ -136,6 +151,7 @@ fn rgba_to_image(mut buffer: RgbaImage, icc: Option<&[u8]>, path: &Path) -> Deco
 pub fn is_supported_image(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case("jxl")
+            || extension.eq_ignore_ascii_case("icns")
             // `ImageFormat::reading_enabled` tells whether the AVIF encoder
             // of `image` is built, not the decoder.
             || (cfg!(feature = "avif") && extension.eq_ignore_ascii_case("avif"))
@@ -255,6 +271,51 @@ mod tests {
     }
 
     #[test]
+    fn decode_icns_png_with_alpha() {
+        let image = decode(&fixture("rgba-16x16.icns")).unwrap();
+        assert_eq!((image.width(), image.height()), (16, 16));
+        assert_eq!(pixel(&image, 0, 0), RED);
+        assert_eq!(pixel(&image, 7, 15), RED);
+        assert_eq!(pixel(&image, 8, 0), [255, 0, 0, 128]);
+        assert_eq!(pixel(&image, 15, 15), [255, 0, 0, 128]);
+    }
+
+    #[test]
+    fn decode_icns_rle_with_mask() {
+        let small = decode(&fixture("rle-16x16.icns")).unwrap();
+        assert_eq!((small.width(), small.height()), (16, 16));
+        assert_eq!(pixel(&small, 0, 0), [30, 20, 10, 255]);
+        assert_eq!(pixel(&small, 1, 0), [60, 50, 40, 128]);
+        assert_eq!(pixel(&small, 2, 0), [90, 80, 70, 0]);
+        assert_eq!(pixel(&small, 15, 15), [0, 0, 255, 200]);
+
+        let large = decode(&fixture("rle-128x128.icns")).unwrap();
+        assert_eq!((large.width(), large.height()), (128, 128));
+        assert_eq!(pixel(&large, 0, 0), [0, 0, 255, 128]);
+        assert_eq!(pixel(&large, 127, 127), [0, 0, 255, 128]);
+    }
+
+    #[test]
+    fn decode_icns_selects_largest_entry() {
+        let image = decode(&fixture("multi-size.icns")).unwrap();
+        assert_eq!((image.width(), image.height()), (32, 32));
+        assert_eq!(pixel(&image, 0, 0), BLUE);
+    }
+
+    #[test]
+    fn decode_detects_icns_from_contents() {
+        let image = decode(&fixture("icns-named.png")).unwrap();
+        assert_eq!((image.width(), image.height()), (16, 16));
+        assert_eq!(pixel(&image, 0, 0), RED);
+        assert_eq!(pixel(&image, 15, 15), [255, 0, 0, 128]);
+    }
+
+    #[test]
+    fn decode_fails_on_truncated_icns() {
+        assert!(decode(&fixture("truncated.icns")).is_err());
+    }
+
+    #[test]
     fn decode_fails_on_corrupt_file() {
         assert!(decode(&fixture("truncated.png")).is_err());
     }
@@ -272,8 +333,8 @@ mod tests {
     #[test]
     fn supported_extensions() {
         for name in [
-            "a.png", "a.jpg", "a.JPG", "a.Jpeg", "a.webp", "a.gif", "a.jxl", "a.JXL", "a.apng",
-            "a.APNG",
+            "a.png", "a.jpg", "a.JPG", "a.Jpeg", "a.webp", "a.gif", "a.jxl", "a.JXL", "a.icns",
+            "a.ICNS", "a.apng", "a.APNG",
         ] {
             assert!(is_supported_image(Path::new(name)), "{name}");
         }
