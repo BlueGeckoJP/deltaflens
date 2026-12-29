@@ -56,6 +56,17 @@ jobs:
       - name: Test with AVIF
         run: cargo test --workspace --features avif
 
+      # The `heif` feature needs libheif and libde265, which the default build
+      # does not.
+      - name: Install libheif
+        run: sudo apt-get install -y libheif-dev libheif-plugin-libde265
+
+      - name: Clippy with HEIF
+        run: cargo clippy --workspace --all-targets --features heif -- -D warnings
+
+      - name: Test with HEIF
+        run: cargo test --workspace --features heif
+
       # The `video` feature needs GStreamer, and its tests the plugins that
       # play the fixtures, which the default build does not.
       - name: Install GStreamer

@@ -99,6 +99,13 @@ mod tests {
         assert_eq!(image.pixels().as_chunks::<4>().0[0], [0, 0, 255, 128]);
     }
 
+    #[cfg(feature = "heif")]
+    #[test]
+    fn thumbnail_decodes_heif() {
+        let image = thumbnail(&fixture("orientation-6.heic"), 8).unwrap();
+        assert_eq!((image.width(), image.height()), (4, 8));
+    }
+
     #[test]
     fn thumbnail_is_converted_to_srgb() {
         // The red of sRGB in Display P3, with a Display P3 profile.

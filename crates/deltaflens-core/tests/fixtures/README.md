@@ -465,3 +465,25 @@ write_family(Path::new("multi-size.icns"), &family);
 cp rgba-16x16.icns icns-named.png
 head -c 20 rgba-16x16.icns > truncated.icns
 ```
+
+## HEIF
+
+Made with `heif-enc` 1.23.7 (libheif, standard lossy YUV 4:2:0 encoding for broad `libde265` compatibility). Input PNGs are 8-bit RGB/RGBA:
+
+- `red-16x16.png`: 16×16 solid `(255, 0, 0)`.
+- `rgba-16x16.png`: 16×16, left half `(255, 0, 0, 255)`, right half `(0, 0, 255, 128)`.
+- `orientation-6.png`: 16×8, left 8×8 `(255, 0, 0)`, right 8×8 `(0, 0, 255)`.
+- `p3-red-16x16.png`: 16×16 solid `(234, 51, 35)` with the Display P3 `iCCP` chunk from `p3-red-8x8.png`, padded to a 4-byte multiple (600 bytes) with its declared length updated so libpng accepts it.
+- `p3-nclx-16x16.png`: 16×16 solid `(234, 51, 35)` with no ICC profile.
+
+```sh
+heif-enc -q 95 -o red-16x16.heic red-16x16.png
+heif-enc -q 95 -o rgba-16x16.heic rgba-16x16.png
+heif-enc -q 95 --rotate-cw 90 -o orientation-6.heic orientation-6.png
+heif-enc -q 95 -o p3-red-16x16.heic p3-red-16x16.png
+heif-enc -q 95 --colour_primaries 12 --transfer_characteristic 13 \
+    --matrix_coefficients 6 --full_range_flag 1 \
+    -o p3-nclx-16x16.heic p3-nclx-16x16.png
+cp red-16x16.heic heic-named.png
+head -c 40 red-16x16.heic > truncated.heic
+```

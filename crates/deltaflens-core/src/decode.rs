@@ -1,6 +1,8 @@
 mod animation;
 mod color;
 mod encode;
+#[cfg(feature = "heif")]
+mod heif;
 mod icns;
 mod jxl;
 mod thumbnail;
@@ -97,6 +99,10 @@ fn decode_inner(path: &Path) -> Result<DecodedImage> {
     if icns::is_icns(path)? {
         return icns::decode(path);
     }
+    #[cfg(feature = "heif")]
+    if heif::is_heif(path)? {
+        return heif::decode(path);
+    }
     decode_with_image(ImageReader::open(path)?.with_guessed_format()?, path)
 }
 
@@ -146,7 +152,7 @@ fn rgba_to_image(mut buffer: RgbaImage, icc: Option<&[u8]>, path: &Path) -> Deco
 
 /// Returns whether the extension of `path` (case-insensitive) belongs to a
 /// format that [`decode`] can read. AVIF is one only with the `avif`
-/// feature.
+/// feature, and HEIF (`.heif`, `.heic`, `.hif`) only with the `heif` feature.
 #[must_use]
 pub fn is_supported_image(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
@@ -155,6 +161,10 @@ pub fn is_supported_image(path: &Path) -> bool {
             // `ImageFormat::reading_enabled` tells whether the AVIF encoder
             // of `image` is built, not the decoder.
             || (cfg!(feature = "avif") && extension.eq_ignore_ascii_case("avif"))
+            || (cfg!(feature = "heif")
+                && (extension.eq_ignore_ascii_case("heif")
+                    || extension.eq_ignore_ascii_case("heic")
+                    || extension.eq_ignore_ascii_case("hif")))
             || ImageFormat::from_extension(extension).is_some_and(|format| format.reading_enabled())
     })
 }
@@ -370,5 +380,74 @@ mod tests {
         for &pixel in image.pixels().as_chunks::<4>().0 {
             assert_close(pixel, RED);
         }
+    }
+
+    #[test]
+    fn heif_is_supported_only_with_its_feature() {
+        for name in ["a.heif", "a.HEIF", "a.heic", "a.HEIC", "a.hif", "a.HIF"] {
+            assert_eq!(is_supported_image(Path::new(name)), cfg!(feature = "heif"));
+        }
+    }
+
+    #[cfg(not(feature = "heif"))]
+    #[test]
+    fn decode_heif_fails_without_its_feature() {
+        assert!(decode(&fixture("red-16x16.heic")).is_err());
+    }
+
+    #[cfg(feature = "heif")]
+    #[test]
+    fn decode_heif_as_bgra() {
+        let image = decode(&fixture("red-16x16.heic")).unwrap();
+        assert_eq!((image.width(), image.height()), (16, 16));
+        for &pixel in image.pixels().as_chunks::<4>().0 {
+            assert_close(pixel, RED);
+        }
+    }
+
+    #[cfg(feature = "heif")]
+    #[test]
+    fn decode_heif_with_alpha() {
+        let image = decode(&fixture("rgba-16x16.heic")).unwrap();
+        assert_eq!((image.width(), image.height()), (16, 16));
+        assert_close(pixel(&image, 2, 8), RED);
+        assert_close(pixel(&image, 13, 8), [255, 0, 0, 128]);
+    }
+
+    #[cfg(feature = "heif")]
+    #[test]
+    fn decode_heif_applies_orientation() {
+        let image = decode(&fixture("orientation-6.heic")).unwrap();
+        assert_eq!((image.width(), image.height()), (8, 16));
+        assert_close(pixel(&image, 4, 3), RED);
+        assert_close(pixel(&image, 4, 12), BLUE);
+    }
+
+    #[cfg(feature = "heif")]
+    #[test]
+    fn decode_heif_converts_icc_and_nclx_to_srgb() {
+        for name in ["p3-red-16x16.heic", "p3-nclx-16x16.heic"] {
+            let image = decode(&fixture(name)).unwrap();
+            assert_eq!((image.width(), image.height()), (16, 16));
+            for &pixel in image.pixels().as_chunks::<4>().0 {
+                assert_close(pixel, RED);
+            }
+        }
+    }
+
+    #[cfg(feature = "heif")]
+    #[test]
+    fn decode_detects_heif_from_contents() {
+        let image = decode(&fixture("heic-named.png")).unwrap();
+        assert_eq!((image.width(), image.height()), (16, 16));
+        for &pixel in image.pixels().as_chunks::<4>().0 {
+            assert_close(pixel, RED);
+        }
+    }
+
+    #[cfg(feature = "heif")]
+    #[test]
+    fn decode_fails_on_truncated_heif() {
+        assert!(decode(&fixture("truncated.heic")).is_err());
     }
 }

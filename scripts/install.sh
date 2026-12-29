@@ -18,7 +18,7 @@ Build and install deltaflens and its freedesktop .desktop entry.
 Options:
   --prefix DIR       Install prefix (default: $PREFIX or ~/.local)
   --features LIST    Comma- or space-separated Cargo features (repeatable)
-  --all-features     Build with all Cargo features (avif, video)
+  --all-features     Build with all Cargo features (avif, heif, video)
   --no-build         Skip cargo build --release and install existing binary
   --uninstall        Remove installed binary and .desktop file
   -h, --help         Show this help message
@@ -162,15 +162,18 @@ fi
 EXTRA_MIMES=""
 if [[ "$ALL_FEATURES" -eq 1 ]]; then
     HAS_AVIF=1
+    HAS_HEIF=1
     HAS_VIDEO=1
 else
     HAS_AVIF=0
+    HAS_HEIF=0
     HAS_VIDEO=0
     if [[ -n "$FEATURES" ]]; then
         normalized_features="${FEATURES//,/ }"
         for token in $normalized_features; do
             case "$token" in
                 avif) HAS_AVIF=1 ;;
+                heif) HAS_HEIF=1 ;;
                 video) HAS_VIDEO=1 ;;
             esac
         done
@@ -179,6 +182,9 @@ fi
 
 if [[ "$HAS_AVIF" -eq 1 ]]; then
     EXTRA_MIMES="${EXTRA_MIMES}image/avif;"
+fi
+if [[ "$HAS_HEIF" -eq 1 ]]; then
+    EXTRA_MIMES="${EXTRA_MIMES}image/heif;image/heic;"
 fi
 if [[ "$HAS_VIDEO" -eq 1 ]]; then
     EXTRA_MIMES="${EXTRA_MIMES}video/mp4;video/x-m4v;video/webm;video/matroska;video/x-matroska;video/quicktime;video/vnd.avi;video/x-msvideo;video/ogg;"

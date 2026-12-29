@@ -54,6 +54,10 @@ gstreamer-allocators = { version = "0.25", optional = true }
 gstreamer-app = { version = "0.25", features = ["v1_24"], optional = true }
 gstreamer-audio = { version = "0.25", optional = true }
 gstreamer-video = { version = "0.25", features = ["v1_24"], optional = true }
+# Opens HEIF/HEIC images with the libheif of the system, which must be
+# installed where it is built. Pin to v1_17 so builds work on Ubuntu 24.04
+# as well as newer distributions.
+libheif-rs = { version = "2", default-features = false, features = ["v1_17"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # For `mallopt` (glibc) and `poll` on DMA-BUF file descriptors.
@@ -62,6 +66,8 @@ libc = "0.2"
 [features]
 # Opens AVIF images with dav1d, which must be installed where it is built.
 avif = ["image/avif-native"]
+# Opens HEIF/HEIC images with libheif, which must be installed where it is built.
+heif = ["dep:libheif-rs"]
 # Plays videos with GStreamer, which must be installed where it is built.
 video = [
     "dep:gstreamer",

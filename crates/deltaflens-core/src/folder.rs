@@ -185,6 +185,18 @@ mod tests {
     }
 
     #[test]
+    fn list_media_includes_heif_only_with_its_feature() {
+        let dir = TempDir::with_files("folder-heif", &["a.png", "b.heic", "c.heif", "d.HIF"]);
+        let images = list_media(dir.path(), false).unwrap();
+        let expected: &[&str] = if cfg!(feature = "heif") {
+            &["a.png", "b.heic", "c.heif", "d.HIF"]
+        } else {
+            &["a.png"]
+        };
+        assert_eq!(dir.names(&images), expected);
+    }
+
+    #[test]
     fn list_media_includes_videos_only_with_their_feature() {
         let dir = TempDir::with_files(
             "folder-video",

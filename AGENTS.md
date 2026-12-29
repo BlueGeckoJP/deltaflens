@@ -46,6 +46,20 @@ cargo test --workspace --features avif
 
 既定の feature では、システムのライブラリなしでビルドでき、AVIF は対応形式に入らない（エクスプローラーにも ←→ の一覧にも出ない）。
 
+## HEIF
+
+HEIF（`.heif` / `.heic` / `.hif`）は Cargo の feature `heif` を有効にしたときだけ開ける。デコードには libheif（`libde265` プラグインを含む）を使うので、ビルドする環境に libheif の開発用のパッケージを入れる（pkg-config で見つかる必要がある）。
+
+- Debian / Ubuntu: `libheif-dev`、`libheif-plugin-libde265`
+- Arch: `libheif`
+
+```sh
+cargo run --features heif
+cargo test --workspace --features heif
+```
+
+既定の feature では、libheif なしでビルドでき、HEIF は対応形式に入らない。
+
 ## Video
 
 動画は Cargo の feature `video` を有効にしたときだけ開ける。再生には GStreamer（1.24 以上、`videoconvertscale` 要素および DMA-DRM ネゴシエーションを含む）を使うので、ビルドする環境に GStreamer の開発用のパッケージを入れる（pkg-config で見つかる必要がある）。動かす環境とテストする環境には、`playbin3` などの要素と、コンテナーやコーデックのプラグインも入れる。

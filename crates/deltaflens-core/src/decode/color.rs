@@ -2,6 +2,8 @@
 //! they are shown in.
 
 use eyre::{Result, bail};
+#[cfg(any(feature = "heif", test))]
+use moxcms::{CicpColorPrimaries, CicpProfile, MatrixCoefficients, TransferCharacteristics};
 use moxcms::{ColorProfile, DataColorSpace, Layout, ToneReprCurve, TransformOptions, Xyzd};
 
 /// How many pixels are converted at a time, so that a copy of the whole image
@@ -17,11 +19,51 @@ const CHUNK_PIXELS: usize = 64 * 1024;
 /// other than RGB or gray, such as CMYK.
 pub(super) fn convert_to_srgb(pixels: &mut [u8], icc: &[u8]) -> Result<()> {
     let profile = ColorProfile::new_from_slice(icc)?;
+    convert_profile_to_srgb(pixels, &profile)
+}
+
+/// Converts RGBA `pixels` from the color space described by CICP/NCLX values
+/// to sRGB. Unspecified or sRGB values leave `pixels` unchanged.
+///
+/// # Errors
+///
+/// Returns an error if the CICP values are invalid or cannot be converted.
+#[cfg(any(feature = "heif", test))]
+pub(super) fn convert_cicp_to_srgb(
+    pixels: &mut [u8],
+    primaries: u8,
+    transfer: u8,
+    matrix: u8,
+    full_range: bool,
+) -> Result<()> {
+    let color_primaries = CicpColorPrimaries::try_from(primaries)?;
+    let transfer_characteristics = TransferCharacteristics::try_from(transfer)?;
+    if matches!(
+        color_primaries,
+        CicpColorPrimaries::Reserved | CicpColorPrimaries::Unspecified
+    ) || matches!(
+        transfer_characteristics,
+        TransferCharacteristics::Reserved | TransferCharacteristics::Unspecified
+    ) {
+        return Ok(());
+    }
+    let matrix_coefficients =
+        MatrixCoefficients::try_from(matrix).unwrap_or(MatrixCoefficients::Unspecified);
+    let profile = ColorProfile::new_from_cicp(CicpProfile {
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
+    });
+    convert_profile_to_srgb(pixels, &profile)
+}
+
+fn convert_profile_to_srgb(pixels: &mut [u8], profile: &ColorProfile) -> Result<()> {
     let srgb = ColorProfile::new_srgb();
     let options = TransformOptions::default();
     match profile.color_space {
         DataColorSpace::Rgb => {
-            if is_srgb(&profile) {
+            if is_srgb(profile) {
                 return Ok(());
             }
             let transform =
@@ -217,5 +259,23 @@ mod tests {
         profile.color_space = DataColorSpace::Cmyk;
         let icc = profile.encode().unwrap();
         assert!(convert_to_srgb(&mut [0, 0, 0, 255], &icc).is_err());
+    }
+
+    #[test]
+    fn cicp_display_p3_is_converted() {
+        let mut pixels = [[234, 51, 35, 255], [255, 255, 255, 128]].concat();
+        convert_cicp_to_srgb(&mut pixels, 12, 13, 6, true).unwrap();
+        assert_close(&pixels, &[255, 0, 0, 255, 255, 255, 255, 128]);
+    }
+
+    #[test]
+    fn cicp_srgb_and_unspecified_are_left_alone() {
+        let mut srgb = vec![12, 34, 56, 78];
+        convert_cicp_to_srgb(&mut srgb, 1, 13, 6, true).unwrap();
+        assert_eq!(srgb, [12, 34, 56, 78]);
+
+        let mut unspecified = vec![12, 34, 56, 78];
+        convert_cicp_to_srgb(&mut unspecified, 2, 2, 2, true).unwrap();
+        assert_eq!(unspecified, [12, 34, 56, 78]);
     }
 }

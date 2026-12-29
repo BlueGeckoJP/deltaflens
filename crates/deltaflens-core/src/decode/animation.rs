@@ -471,6 +471,7 @@ mod tests {
             "red-3x2.gif",
             "rgba-16x16.icns",
             "rle-16x16.icns",
+            "red-16x16.heic",
             "orientation-6.jxl",
             "README.md",
         ] {
