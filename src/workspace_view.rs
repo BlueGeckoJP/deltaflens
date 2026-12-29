@@ -6,7 +6,7 @@ use std::{
 };
 
 use deltaflens_core::{
-    Axis, Direction, DropZone, Layout, PaneId, Preset, SeekDirection, Session, Side, Tab,
+    Axis, Direction, DropZone, Layout, Pane, PaneId, Preset, SeekDirection, Session, Side, Tab,
     TabContent, TabId, VerticalTabs, Workspace, drop_zone, platform,
 };
 use eyre::{Result, eyre};
@@ -26,7 +26,7 @@ use crate::{
     settings_view::SettingsView,
     theme::{Theme, theme},
     thumbnails::Thumbnails,
-    viewer::Viewer,
+    viewer::{Viewer, ViewerEvent},
     window_frame::{self, ROUNDING},
 };
 
@@ -421,10 +421,12 @@ impl WorkspaceView {
             TabContent::Viewer { path } => {
                 let images = self.images.clone();
                 let settings = &self.settings;
-                let context_menu = self.context_menu.clone();
-                TabView::Viewer(
-                    cx.new(|cx| Viewer::new(path, images, settings, context_menu, window, cx)),
-                )
+                let viewer = cx.new(|cx| Viewer::new(path, images, settings, window, cx));
+                cx.subscribe_in(&viewer, window, move |this, viewer, event, window, cx| {
+                    this.on_viewer_event(tab_id, viewer, event, window, cx);
+                })
+                .detach();
+                TabView::Viewer(viewer)
             }
             TabContent::Settings => {
                 let settings = self.settings.clone();
@@ -443,6 +445,66 @@ impl WorkspaceView {
                 TabView::Explorer(explorer)
             }
         }
+    }
+
+    fn on_viewer_event(
+        &mut self,
+        tab_id: TabId,
+        viewer: &Entity<Viewer>,
+        event: &ViewerEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ViewerEvent::OpenMenu(position) => {
+                let mut menu = viewer.read(cx).menu(*position, viewer, window, cx);
+                if let Some(pane_id) = self.workspace.pane_of_tab(tab_id) {
+                    menu = self.add_close_multiple_tabs(menu, pane_id, tab_id, cx);
+                }
+                self.context_menu
+                    .update(cx, |context_menu, cx| context_menu.show(menu, cx));
+            }
+        }
+    }
+
+    fn add_close_multiple_tabs(
+        &self,
+        menu: Menu,
+        pane_id: PaneId,
+        tab_id: TabId,
+        cx: &Context<Self>,
+    ) -> Menu {
+        let this = cx.entity().downgrade();
+        let close_other = {
+            let this = this.clone();
+            move |_: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| this.close_other_tabs(pane_id, tab_id, cx));
+            }
+        };
+        let close_duplicated = {
+            let this = this.clone();
+            move |_: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| {
+                    this.close_duplicated_tabs(pane_id, tab_id, cx);
+                });
+            }
+        };
+        let close_all = move |_: &mut Window, cx: &mut App| {
+            let _ = this.update(cx, |this, cx| this.close_all_tabs(pane_id, cx));
+        };
+        let pane = self.workspace.pane(pane_id).ok();
+        let can_close_all = pane.is_some_and(|pane| !pane.tabs().is_empty());
+        let can_close_other = pane.is_some_and(|pane| pane.tabs().len() > 1);
+        let can_close_duplicated = pane.is_some_and(Pane::has_duplicated_tabs);
+        menu.submenu("Close multiple tabs", can_close_all, |menu| {
+            menu.item_enabled("Close other tabs", can_close_other, close_other)
+                .item_enabled(
+                    "Close duplicated tabs",
+                    can_close_duplicated,
+                    close_duplicated,
+                )
+                .item_enabled("Close all tabs", can_close_all, close_all)
+        })
     }
 
     fn on_explorer_event(
@@ -764,6 +826,33 @@ impl WorkspaceView {
         match self.workspace.close_tab(pane_id, tab_id) {
             Ok(()) => {
                 self.views.remove(&tab_id);
+                cx.notify();
+            }
+            Err(error) => tracing::error!("{error:#}"),
+        }
+    }
+
+    fn close_all_tabs(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let result = self.workspace.close_all_tabs(pane_id);
+        self.finish_closing_tabs(result, cx);
+    }
+
+    fn close_other_tabs(&mut self, pane_id: PaneId, tab_id: TabId, cx: &mut Context<Self>) {
+        let result = self.workspace.close_other_tabs(pane_id, tab_id);
+        self.finish_closing_tabs(result, cx);
+    }
+
+    fn close_duplicated_tabs(&mut self, pane_id: PaneId, tab_id: TabId, cx: &mut Context<Self>) {
+        let result = self.workspace.close_duplicated_tabs(pane_id, tab_id);
+        self.finish_closing_tabs(result, cx);
+    }
+
+    fn finish_closing_tabs(&mut self, result: Result<Vec<TabId>>, cx: &mut Context<Self>) {
+        match result {
+            Ok(closed) => {
+                for tab_id in closed {
+                    self.views.remove(&tab_id);
+                }
                 cx.notify();
             }
             Err(error) => tracing::error!("{error:#}"),
@@ -1100,58 +1189,41 @@ impl WorkspaceView {
         let this = cx.entity().downgrade();
         let activate = {
             let this = this.clone();
-            move |_: &mut Window, cx: &mut gpui::App| {
+            move |_: &mut Window, cx: &mut App| {
                 let _ = this.update(cx, |this, cx| this.activate_tab(pane_id, tab_id, cx));
             }
         };
         let copy_tab = {
             let this = this.clone();
-            move |window: &mut Window, cx: &mut gpui::App| {
+            move |window: &mut Window, cx: &mut App| {
                 let _ = this.update(cx, |this, cx| this.clone_tab(tab_id, window, cx));
             }
         };
-        let close = move |_: &mut Window, cx: &mut gpui::App| {
+        let close = move |_: &mut Window, cx: &mut App| {
             let _ = this.update(cx, |this, cx| this.close_tab(pane_id, tab_id, cx));
         };
+        let pane = self.workspace.pane(pane_id).ok();
         // Only one settings tab is opened.
-        let can_clone = self
-            .workspace
-            .pane(pane_id)
-            .ok()
+        let can_clone = pane
             .and_then(|pane| pane.tabs().iter().find(|tab| tab.id() == tab_id))
             .is_some_and(|tab| *tab.content() != TabContent::Settings);
         let layout = self.workspace.layout();
         let has_neighbor = |side| layout.neighbor(pane_id, side).is_some();
+        let can_swap = [Side::Left, Side::Right, Side::Up, Side::Down]
+            .into_iter()
+            .any(has_neighbor);
         let menu = Menu::new(position)
             .before_actions(activate)
             .item_enabled("Clone tab", can_clone, copy_tab)
             .action("Split right", SplitRight, true, window)
             .action("Split down", SplitDown, true, window)
             .separator()
-            .action(
-                "Swap with left pane",
-                SwapPaneLeft,
-                has_neighbor(Side::Left),
-                window,
-            )
-            .action(
-                "Swap with right pane",
-                SwapPaneRight,
-                has_neighbor(Side::Right),
-                window,
-            )
-            .action(
-                "Swap with pane above",
-                SwapPaneUp,
-                has_neighbor(Side::Up),
-                window,
-            )
-            .action(
-                "Swap with pane below",
-                SwapPaneDown,
-                has_neighbor(Side::Down),
-                window,
-            )
+            .submenu("Swap pane", can_swap, |menu| {
+                menu.action("Left", SwapPaneLeft, has_neighbor(Side::Left), window)
+                    .action("Right", SwapPaneRight, has_neighbor(Side::Right), window)
+                    .action("Above", SwapPaneUp, has_neighbor(Side::Up), window)
+                    .action("Below", SwapPaneDown, has_neighbor(Side::Down), window)
+            })
             .separator()
             .action(
                 "Reopen closed tab",
@@ -1167,6 +1239,7 @@ impl WorkspaceView {
             )
             .separator()
             .item("Close tab", close);
+        let menu = self.add_close_multiple_tabs(menu, pane_id, tab_id, cx);
         self.context_menu
             .update(cx, |context_menu, cx| context_menu.show(menu, cx));
     }

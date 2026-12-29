@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use eyre::{Result, eyre};
 
@@ -165,15 +165,104 @@ impl Workspace {
         let pane = self.pane_mut(pane_id)?;
         let index = pane.tabs().iter().position(|tab| tab.id() == tab_id);
         let tab = pane.take_tab(tab_id)?;
+        self.remember_closed_tab(pane_id, index.unwrap_or_default(), tab.content().clone());
+        self.close_pane_if_empty(pane_id)
+    }
+
+    /// Closes every tab in `pane_id` and remembers them for
+    /// [`Self::reopen_closed_tab`]. If `pane_id` is not the only pane, it is
+    /// closed too. Returns the closed tab IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no pane with `pane_id`.
+    pub fn close_all_tabs(&mut self, pane_id: PaneId) -> Result<Vec<TabId>> {
+        let ids: Vec<TabId> = self.pane(pane_id)?.tabs().iter().map(Tab::id).collect();
+        self.close_tab_ids(pane_id, &ids)
+    }
+
+    /// Closes every tab in `pane_id` except `keep_tab_id` and remembers them
+    /// for [`Self::reopen_closed_tab`]. Returns the closed tab IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no pane with `pane_id` or it has no tab
+    /// with `keep_tab_id`.
+    pub fn close_other_tabs(&mut self, pane_id: PaneId, keep_tab_id: TabId) -> Result<Vec<TabId>> {
+        let pane = self.pane(pane_id)?;
+        if !pane.tabs().iter().any(|tab| tab.id() == keep_tab_id) {
+            return Err(eyre!("tab {keep_tab_id:?} is not in the pane"));
+        }
+        let ids: Vec<TabId> = pane
+            .tabs()
+            .iter()
+            .filter(|tab| tab.id() != keep_tab_id)
+            .map(Tab::id)
+            .collect();
+        self.close_tab_ids(pane_id, &ids)
+    }
+
+    /// Closes duplicated tabs in `pane_id` and remembers them for
+    /// [`Self::reopen_closed_tab`]. Keeps `preferred_tab_id` over duplicates of
+    /// its content, and keeps the leftmost tab for any other duplicated
+    /// content. Returns the closed tab IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no pane with `pane_id` or it has no tab
+    /// with `preferred_tab_id`.
+    pub fn close_duplicated_tabs(
+        &mut self,
+        pane_id: PaneId,
+        preferred_tab_id: TabId,
+    ) -> Result<Vec<TabId>> {
+        let pane = self.pane(pane_id)?;
+        let preferred_content = pane
+            .tabs()
+            .iter()
+            .find(|tab| tab.id() == preferred_tab_id)
+            .map(Tab::content)
+            .ok_or_else(|| eyre!("tab {preferred_tab_id:?} is not in the pane"))?;
+        let mut seen = HashSet::new();
+        seen.insert(preferred_content);
+        let mut to_close = Vec::new();
+        for tab in pane.tabs() {
+            if tab.id() == preferred_tab_id {
+                continue;
+            }
+            if !seen.insert(tab.content()) {
+                to_close.push(tab.id());
+            }
+        }
+        self.close_tab_ids(pane_id, &to_close)
+    }
+
+    fn remember_closed_tab(&mut self, pane_id: PaneId, index: usize, content: TabContent) {
         if self.closed_tabs.len() == MAX_CLOSED_TABS {
             self.closed_tabs.pop_front();
         }
         self.closed_tabs.push_back(ClosedTab {
-            content: tab.content().clone(),
+            content,
             pane_id,
-            index: index.unwrap_or_default(),
+            index,
         });
-        self.close_pane_if_empty(pane_id)
+    }
+
+    fn close_tab_ids(&mut self, pane_id: PaneId, tab_ids: &[TabId]) -> Result<Vec<TabId>> {
+        let mut closed = Vec::with_capacity(tab_ids.len());
+        for &tab_id in tab_ids {
+            let pane = self.pane_mut(pane_id)?;
+            let index = pane
+                .tabs()
+                .iter()
+                .position(|tab| tab.id() == tab_id)
+                .ok_or_else(|| eyre!("tab {tab_id:?} is not in the pane"))?;
+            let tab = pane.take_tab(tab_id)?;
+            self.remember_closed_tab(pane_id, index, tab.content().clone());
+            closed.push(tab_id);
+        }
+        self.close_pane_if_empty(pane_id)?;
+        Ok(closed)
     }
 
     /// Reopens the most recently closed tab whose content still `exists`, and
@@ -1503,5 +1592,145 @@ mod tests {
         assert_eq!(groups[0].name, None);
         assert_eq!(groups[0].active, Some(tab_id));
         assert!(!groups[0].marked);
+    }
+
+    #[test]
+    fn close_all_tabs_in_only_pane_leaves_it_empty_and_reopens_in_order() {
+        let mut workspace = Workspace::new();
+        let pane_id = workspace.focused_pane();
+        let a = workspace.open_tab(pane_id, viewer("a.jxl")).unwrap();
+        let b = workspace.open_tab(pane_id, viewer("b.jxl")).unwrap();
+        let c = workspace.open_tab(pane_id, viewer("c.jxl")).unwrap();
+
+        let closed = workspace.close_all_tabs(pane_id).unwrap();
+        assert_eq!(closed, vec![a, b, c]);
+        assert_eq!(workspace.pane(pane_id).unwrap().tabs(), []);
+
+        while workspace.reopen_closed_tab(|_| true).is_some() {}
+        let contents: Vec<_> = workspace
+            .pane(pane_id)
+            .unwrap()
+            .tabs()
+            .iter()
+            .map(|tab| tab.content().clone())
+            .collect();
+        assert_eq!(
+            contents,
+            vec![viewer("a.jxl"), viewer("b.jxl"), viewer("c.jxl")]
+        );
+    }
+
+    #[test]
+    fn close_all_tabs_in_split_closes_pane_updates_focus_and_destination() {
+        let mut workspace = Workspace::new();
+        let left = workspace.focused_pane();
+        workspace.open_tab(left, viewer("a.jxl")).unwrap();
+        let right = workspace.split_pane(left, Axis::Horizontal).unwrap();
+        workspace.toggle_destination(right).unwrap();
+        workspace.open_tab(right, viewer("b.jxl")).unwrap();
+
+        let closed = workspace.close_all_tabs(right).unwrap();
+        assert_eq!(closed.len(), 2);
+        assert!(workspace.pane(right).is_err());
+        assert_eq!(workspace.focused_pane(), left);
+        assert_eq!(workspace.destination(), None);
+        assert!(workspace.close_all_tabs(PaneId(99)).is_err());
+    }
+
+    #[test]
+    fn close_other_tabs_keeps_only_target_and_reopens_in_order() {
+        let mut workspace = Workspace::new();
+        let pane_id = workspace.focused_pane();
+        let a = workspace.open_tab(pane_id, viewer("a.jxl")).unwrap();
+        let b = workspace.open_tab(pane_id, viewer("b.jxl")).unwrap();
+        let c = workspace.open_tab(pane_id, viewer("c.jxl")).unwrap();
+
+        let closed = workspace.close_other_tabs(pane_id, b).unwrap();
+        assert_eq!(closed, vec![a, c]);
+        let pane = workspace.pane(pane_id).unwrap();
+        assert_eq!(pane.tabs().iter().map(Tab::id).collect::<Vec<_>>(), vec![b]);
+        assert_eq!(pane.active_tab().map(Tab::id), Some(b));
+
+        assert_eq!(workspace.close_other_tabs(pane_id, b).unwrap(), []);
+        assert!(workspace.close_other_tabs(pane_id, TabId(99)).is_err());
+        assert!(workspace.close_other_tabs(PaneId(99), b).is_err());
+
+        while workspace.reopen_closed_tab(|_| true).is_some() {}
+        let contents: Vec<_> = workspace
+            .pane(pane_id)
+            .unwrap()
+            .tabs()
+            .iter()
+            .map(|tab| tab.content().clone())
+            .collect();
+        assert_eq!(
+            contents,
+            vec![viewer("a.jxl"), viewer("b.jxl"), viewer("c.jxl")]
+        );
+    }
+
+    #[test]
+    fn close_duplicated_tabs_prefers_target_then_leftmost() {
+        let mut workspace = Workspace::new();
+        let pane_id = workspace.focused_pane();
+        let a1 = workspace.open_tab(pane_id, viewer("a.jxl")).unwrap();
+        let b1 = workspace.open_tab(pane_id, viewer("b.jxl")).unwrap();
+        let a2 = workspace.open_tab(pane_id, viewer("a.jxl")).unwrap();
+        let b2 = workspace.open_tab(pane_id, viewer("b.jxl")).unwrap();
+        let c1 = workspace.open_tab(pane_id, viewer("c.jxl")).unwrap();
+
+        let closed = workspace.close_duplicated_tabs(pane_id, a2).unwrap();
+        assert_eq!(closed, vec![a1, b2]);
+        let remaining: Vec<_> = workspace
+            .pane(pane_id)
+            .unwrap()
+            .tabs()
+            .iter()
+            .map(Tab::id)
+            .collect();
+        assert_eq!(remaining, vec![b1, a2, c1]);
+
+        assert_eq!(workspace.close_duplicated_tabs(pane_id, a2).unwrap(), []);
+        assert!(workspace.close_duplicated_tabs(pane_id, TabId(99)).is_err());
+        assert!(workspace.close_duplicated_tabs(PaneId(99), a2).is_err());
+
+        while workspace.reopen_closed_tab(|_| true).is_some() {}
+        let contents: Vec<_> = workspace
+            .pane(pane_id)
+            .unwrap()
+            .tabs()
+            .iter()
+            .map(|tab| tab.content().clone())
+            .collect();
+        assert_eq!(
+            contents,
+            vec![
+                viewer("a.jxl"),
+                viewer("b.jxl"),
+                viewer("a.jxl"),
+                viewer("b.jxl"),
+                viewer("c.jxl"),
+            ]
+        );
+    }
+
+    #[test]
+    fn close_duplicated_tabs_keeps_leftmost_when_target_is_unrelated() {
+        let mut workspace = Workspace::new();
+        let pane_id = workspace.focused_pane();
+        let a1 = workspace.open_tab(pane_id, viewer("a.jxl")).unwrap();
+        let a2 = workspace.open_tab(pane_id, viewer("a.jxl")).unwrap();
+        let b1 = workspace.open_tab(pane_id, viewer("b.jxl")).unwrap();
+
+        let closed = workspace.close_duplicated_tabs(pane_id, b1).unwrap();
+        assert_eq!(closed, vec![a2]);
+        let remaining: Vec<_> = workspace
+            .pane(pane_id)
+            .unwrap()
+            .tabs()
+            .iter()
+            .map(Tab::id)
+            .collect();
+        assert_eq!(remaining, vec![a1, b1]);
     }
 }

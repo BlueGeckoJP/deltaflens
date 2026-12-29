@@ -11,16 +11,16 @@ use deltaflens_core::{
     prefetch_images, visible_tiles, volume_at,
 };
 use gpui::{
-    App, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Entity, FontFeatures,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, RenderImage,
-    Rgba, ScrollDelta, ScrollEvent, SharedString, Subscription, Task, Window, canvas, div, fill,
-    point, prelude::*, px, size,
+    App, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
+    FontFeatures, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
+    Point, RenderImage, Rgba, ScrollDelta, ScrollEvent, SharedString, Subscription, Task, Window,
+    canvas, div, fill, point, prelude::*, px, size,
 };
 
 use crate::{
     file_actions,
     images::{ImageKey, Images, ImagesEvent, Picture, Request},
-    menu::{ContextMenu, Menu},
+    menu::Menu,
     playback::{NotAnimated, Playback, Resume, frame_at, seek_fraction},
     render_image::paint_image,
     settings::SettingsStore,
@@ -136,7 +136,6 @@ pub struct Viewer {
     /// The folder being listed, if any.
     folder_task: Option<(PathBuf, Task<()>)>,
     settings: Entity<SettingsStore>,
-    context_menu: Entity<ContextMenu>,
     /// The error of the last action from the context menu.
     notice: Option<SharedString>,
     /// The animation of the current image, played while the tab is visible.
@@ -209,12 +208,18 @@ struct Folder {
     media: Vec<PathBuf>,
 }
 
+/// Events sent by a [`Viewer`] to its owning workspace.
+pub enum ViewerEvent {
+    OpenMenu(Point<Pixels>),
+}
+
+impl EventEmitter<ViewerEvent> for Viewer {}
+
 impl Viewer {
     pub fn new(
         path: PathBuf,
         images: Entity<Images>,
         settings: &Entity<SettingsStore>,
-        context_menu: Entity<ContextMenu>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -273,7 +278,6 @@ impl Viewer {
             folder: None,
             folder_task: None,
             settings: settings.clone(),
-            context_menu,
             notice: None,
             animation: None,
             resume: None,
@@ -1132,11 +1136,16 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Opens the menu of the image at the mouse. Its actions apply to the
-    /// active tab of the focused pane, which pressing the pane made this one.
-    fn show_menu(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Builds the right-click menu of the image at `position`.
+    pub fn menu(
+        &self,
+        position: Point<Pixels>,
+        viewer: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Menu {
         let path = self.key.path.clone();
-        let this = cx.entity().downgrade();
+        let this = viewer.downgrade();
         let open_command = self.settings.read(cx).settings().open_command.clone();
         let playing = self
             .playback_state(cx)
@@ -1144,7 +1153,7 @@ impl Viewer {
             .or_else(|| Some(self.video_playback(cx)?.state().is_playing()));
         // A frame of a video is not copied as an image.
         let image = !self.is_video();
-        let menu = Menu::new(event.position)
+        Menu::new(position)
             .when_some(playing, |menu, playing| {
                 let label = if playing { "Pause" } else { "Play" };
                 menu.action(label, TogglePlayback, true, window).separator()
@@ -1191,9 +1200,7 @@ impl Viewer {
             .action("Split right", SplitRight, true, window)
             .action("Split down", SplitDown, true, window)
             .separator()
-            .action("Close tab", CloseTab, true, window);
-        self.context_menu
-            .update(cx, |context_menu, cx| context_menu.show(menu, cx));
+            .action("Close tab", CloseTab, true, window)
     }
 
     /// Copies the image to the clipboard in the background.
@@ -1646,7 +1653,12 @@ impl Render for Viewer {
             .when(dragging, |this| this.cursor(CursorStyle::ClosedHand))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::show_menu))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_, event: &MouseDownEvent, _, cx| {
+                    cx.emit(ViewerEvent::OpenMenu(event.position));
+                }),
+            )
             .child(
                 canvas(
                     {

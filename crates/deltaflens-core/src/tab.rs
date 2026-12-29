@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::TabId;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TabContent {
     Viewer {
         path: PathBuf,

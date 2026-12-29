@@ -1,12 +1,15 @@
 //! The menus opened by right-clicking. A window shows at most one, over
 //! everything else.
 
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use gpui::{
-    Action, App, ClickEvent, Context, Entity, KeybindingKeystroke, Modifiers, MouseDownEvent,
-    OperatingSystem, Pixels, Point, Rgba, SharedString, Window, anchored, canvas, deferred, div,
-    prelude::*, px,
+    Action, Anchor, App, Bounds, ClickEvent, Context, Entity, KeybindingKeystroke, Modifiers,
+    MouseDownEvent, OperatingSystem, Pixels, Point, Rgba, SharedString, Window, anchored, canvas,
+    deferred, div, point, prelude::*, px,
 };
 
 use crate::{
@@ -18,15 +21,24 @@ use crate::{
 const CHECK_SIZE: Pixels = px(12.);
 /// A check mark on a 12 × 12 grid.
 const CHECK_LINES: &[[(f32, f32); 2]] = &[[(2., 6.5), (5., 9.5)], [(5., 9.5), (10.5, 3.)]];
+/// The size of the square that holds a submenu chevron.
+const SUBMENU_ARROW_SIZE: Pixels = px(12.);
+/// A right-pointing chevron on a 12 × 12 grid.
+const SUBMENU_ARROW_LINES: &[[(f32, f32); 2]] = &[[(4.5, 2.5), (8., 6.)], [(8., 6.), (4.5, 9.5)]];
 
 /// What an item does when clicked.
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// The items of a submenu (one level deep).
+pub struct Submenu {
+    items: Vec<Item>,
+}
 
 /// The items of a menu, and where it opens.
 pub struct Menu {
     /// In window coordinates.
     position: Point<Pixels>,
-    items: Vec<Item>,
+    entries: Submenu,
     /// Runs before the action of any item, such as to activate the tab that
     /// was right-clicked.
     before_actions: Option<Handler>,
@@ -34,7 +46,14 @@ pub struct Menu {
 
 enum Item {
     Entry(Entry),
+    Submenu(SubmenuEntry),
     Separator,
+}
+
+struct SubmenuEntry {
+    label: SharedString,
+    enabled: bool,
+    items: Vec<Item>,
 }
 
 struct Entry {
@@ -55,15 +74,7 @@ enum Command {
     Action(Box<dyn Action>),
 }
 
-impl Menu {
-    pub fn new(position: Point<Pixels>) -> Self {
-        Self {
-            position,
-            items: Vec::new(),
-            before_actions: None,
-        }
-    }
-
+impl Submenu {
     /// An item that runs `handler`, after the menu is closed.
     pub fn item(
         self,
@@ -128,6 +139,84 @@ impl Menu {
         self.items.push(Item::Separator);
         self
     }
+}
+
+impl FluentBuilder for Submenu {}
+
+impl Menu {
+    pub fn new(position: Point<Pixels>) -> Self {
+        Self {
+            position,
+            entries: Submenu { items: Vec::new() },
+            before_actions: None,
+        }
+    }
+
+    /// An item that runs `handler`, after the menu is closed.
+    pub fn item(
+        mut self,
+        label: impl Into<SharedString>,
+        handler: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.entries = self.entries.item(label, handler);
+        self
+    }
+
+    /// An item that runs `handler`, grayed out and doing nothing unless
+    /// `enabled`.
+    pub fn item_enabled(
+        mut self,
+        label: impl Into<SharedString>,
+        enabled: bool,
+        handler: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.entries = self.entries.item_enabled(label, enabled, handler);
+        self
+    }
+
+    /// An item that dispatches `action`, showing its key. It is grayed out
+    /// and does nothing unless `enabled`.
+    pub fn action(
+        mut self,
+        label: impl Into<SharedString>,
+        action: impl Action,
+        enabled: bool,
+        window: &Window,
+    ) -> Self {
+        self.entries = self.entries.action(label, action, enabled, window);
+        self
+    }
+
+    /// A submenu opened by hovering or clicking its row. It is grayed out
+    /// and does not open unless `enabled`.
+    pub fn submenu(
+        mut self,
+        label: impl Into<SharedString>,
+        enabled: bool,
+        build: impl FnOnce(Submenu) -> Submenu,
+    ) -> Self {
+        let submenu = build(Submenu { items: Vec::new() });
+        self.entries.items.push(Item::Submenu(SubmenuEntry {
+            label: label.into(),
+            enabled,
+            items: submenu.items,
+        }));
+        self
+    }
+
+    /// Makes the item added last one that is on or off, with a check mark
+    /// when `checked`. The items of a menu with such items leave room for the
+    /// mark.
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.entries = self.entries.checked(checked);
+        self
+    }
+
+    /// A line between groups of items.
+    pub fn separator(mut self) -> Self {
+        self.entries = self.entries.separator();
+        self
+    }
 
     /// Runs `prepare` before the action of any item.
     pub fn before_actions(mut self, prepare: impl Fn(&mut Window, &mut App) + 'static) -> Self {
@@ -144,22 +233,67 @@ impl FluentBuilder for Menu {}
 #[derive(Default)]
 pub struct ContextMenu {
     menu: Option<Menu>,
+    /// Index of the open submenu item in the root menu, if any.
+    open_submenu: Option<usize>,
+    /// Window-coordinate bounds of each child in the root menu, recorded at
+    /// prepaint.
+    row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// Window-coordinate bounds of the open submenu panel, recorded at
+    /// prepaint.
+    submenu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl ContextMenu {
     pub fn show(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = Some(menu);
+        self.open_submenu = None;
+        self.row_bounds.borrow_mut().clear();
+        self.submenu_bounds.set(None);
         cx.notify();
     }
 
     /// Closes the menu. Returns whether one was open.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
         let open = self.menu.take().is_some();
+        self.open_submenu = None;
+        self.row_bounds.borrow_mut().clear();
+        self.submenu_bounds.set(None);
         if open {
             cx.notify();
         }
         open
     }
+
+    fn set_open_submenu(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        if self.open_submenu != index {
+            self.open_submenu = index;
+            self.submenu_bounds.set(None);
+            cx.notify();
+        }
+    }
+}
+
+fn has_check_marks(items: &[Item]) -> bool {
+    items
+        .iter()
+        .any(|item| matches!(item, Item::Entry(entry) if entry.checked.is_some()))
+}
+
+fn menu_panel(theme: &Theme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w(px(180.))
+        .p_1()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.menu_border)
+        .bg(theme.menu)
+        .text_sm()
+        .text_color(theme.text)
+        .shadow_md()
+        // Keep clicks on the menu from reaching the elements under it.
+        .occlude()
 }
 
 /// `marks` leaves room for a check mark in front of the label.
@@ -168,6 +302,7 @@ fn render_entry(
     entry: &Entry,
     marks: bool,
     before_actions: Option<&Handler>,
+    is_root: bool,
     context_menu: Entity<ContextMenu>,
     theme: &Theme,
 ) -> impl IntoElement + use<> {
@@ -189,10 +324,13 @@ fn render_entry(
             })
         }
     };
+    let id_prefix = if is_root { "menu-item" } else { "submenu-item" };
     let hover = theme.element_hover;
+    let hover_menu = context_menu.clone();
     div()
-        .id(("menu-item", index))
+        .id((id_prefix, index))
         .flex()
+        .items_center()
         .justify_between()
         .gap_6()
         .px_3()
@@ -215,6 +353,13 @@ fn render_entry(
                 .clone()
                 .map(|shortcut| div().text_color(shortcut_color).child(shortcut)),
         )
+        .when(is_root, |this| {
+            this.on_hover(move |hovered, _, cx| {
+                if *hovered {
+                    hover_menu.update(cx, |menu, cx| menu.set_open_submenu(None, cx));
+                }
+            })
+        })
         .when(entry.enabled, |this| {
             this.hover(move |style| style.bg(hover))
                 // Not a listener of the menu, so that the handler may update
@@ -224,6 +369,97 @@ fn render_entry(
                     handler(window, cx);
                 })
         })
+}
+
+fn render_submenu_entry(
+    index: usize,
+    entry: &SubmenuEntry,
+    marks: bool,
+    is_open: bool,
+    context_menu: Entity<ContextMenu>,
+    theme: &Theme,
+) -> impl IntoElement + use<> {
+    let (label_color, arrow_color) = if entry.enabled {
+        (theme.text, theme.text_muted)
+    } else {
+        (theme.text_disabled, theme.text_disabled)
+    };
+    let hover = theme.element_hover;
+    let hover_menu = context_menu.clone();
+    let enabled = entry.enabled;
+    div()
+        .id(("menu-item", index))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_6()
+        .px_3()
+        .py_1()
+        .rounded_sm()
+        .text_color(label_color)
+        .when(is_open && enabled, |this| this.bg(hover))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when(marks, |this| this.child(check_mark(false, label_color)))
+                .child(entry.label.clone()),
+        )
+        .child(submenu_arrow(arrow_color))
+        .on_hover(move |hovered, _, cx| {
+            if *hovered {
+                let next = enabled.then_some(index);
+                hover_menu.update(cx, |menu, cx| menu.set_open_submenu(next, cx));
+            }
+        })
+        .when(enabled, |this| {
+            this.hover(move |style| style.bg(hover))
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    context_menu.update(cx, |menu, cx| menu.set_open_submenu(Some(index), cx));
+                })
+        })
+}
+
+fn render_items(
+    items: &[Item],
+    before_actions: Option<&Handler>,
+    open_submenu: Option<usize>,
+    is_root: bool,
+    context_menu: &Entity<ContextMenu>,
+    theme: &Theme,
+) -> Vec<gpui::AnyElement> {
+    let marks = has_check_marks(items);
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            Item::Entry(entry) => render_entry(
+                index,
+                entry,
+                marks,
+                before_actions,
+                is_root,
+                context_menu.clone(),
+                theme,
+            )
+            .into_any_element(),
+            Item::Submenu(entry) => render_submenu_entry(
+                index,
+                entry,
+                marks,
+                open_submenu == Some(index),
+                context_menu.clone(),
+                theme,
+            )
+            .into_any_element(),
+            Item::Separator => div()
+                .h(px(1.))
+                .my_1()
+                .bg(theme.menu_border)
+                .into_any_element(),
+        })
+        .collect()
 }
 
 /// The room for a check mark, with the mark when `checked`.
@@ -242,6 +478,16 @@ fn check_mark(checked: bool, color: Rgba) -> impl IntoElement {
         })
 }
 
+fn submenu_arrow(color: Rgba) -> impl IntoElement {
+    div().flex_shrink_0().size(SUBMENU_ARROW_SIZE).child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| paint_lines(SUBMENU_ARROW_LINES, color, bounds, window),
+        )
+        .size_full(),
+    )
+}
+
 impl Render for ContextMenu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(menu) = &self.menu else {
@@ -249,56 +495,79 @@ impl Render for ContextMenu {
         };
         let theme = theme(cx);
         let entity = cx.entity();
-        let marks = menu
-            .items
-            .iter()
-            .any(|item| matches!(item, Item::Entry(entry) if entry.checked.is_some()));
-        let items: Vec<_> = menu
-            .items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| match item {
-                Item::Entry(entry) => render_entry(
-                    index,
-                    entry,
-                    marks,
-                    menu.before_actions.as_ref(),
-                    entity.clone(),
-                    &theme,
-                )
-                .into_any_element(),
-                Item::Separator => div()
-                    .h(px(1.))
-                    .my_1()
-                    .bg(theme.menu_border)
-                    .into_any_element(),
-            })
-            .collect();
-        deferred(
+        let row_bounds = self.row_bounds.clone();
+        let root_items = render_items(
+            &menu.entries.items,
+            menu.before_actions.as_ref(),
+            self.open_submenu,
+            true,
+            &entity,
+            &theme,
+        );
+        let root_deferred = deferred(
             anchored().position(menu.position).snap_to_window().child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w(px(180.))
-                    .p_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.menu_border)
-                    .bg(theme.menu)
-                    .text_sm()
-                    .text_color(theme.text)
-                    .shadow_md()
-                    // Keep clicks on the menu from reaching the elements under
-                    // it.
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                menu_panel(&theme)
+                    .on_children_prepainted(move |bounds, _, _| {
+                        *row_bounds.borrow_mut() = bounds;
+                    })
+                    .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        if this
+                            .submenu_bounds
+                            .get()
+                            .is_some_and(|bounds| bounds.contains(&event.position))
+                        {
+                            return;
+                        }
                         this.dismiss(cx);
                     }))
-                    .children(items),
+                    .children(root_items),
             ),
         )
-        .with_priority(1)
-        .into_any_element()
+        .with_priority(1);
+
+        let submenu_deferred = self
+            .open_submenu
+            .and_then(|index| {
+                let target = self.row_bounds.borrow().get(index).copied()?;
+                let Item::Submenu(sub) = menu.entries.items.get(index)? else {
+                    return None;
+                };
+                sub.enabled.then_some((target, &sub.items))
+            })
+            .map(|(target, items)| {
+                let submenu_bounds = self.submenu_bounds.clone();
+                let sub_items = render_items(
+                    items,
+                    menu.before_actions.as_ref(),
+                    None,
+                    false,
+                    &entity,
+                    &theme,
+                );
+                let panel = div()
+                    .on_children_prepainted(move |bounds, _, _| {
+                        submenu_bounds.set(bounds.first().copied());
+                    })
+                    .child(menu_panel(&theme).children(sub_items));
+                deferred(
+                    anchored()
+                        .attach(target, Anchor::TopRight)
+                        .anchor(Anchor::TopLeft)
+                        .offset(point(px(4.), px(-5.)))
+                        .snap_to_window()
+                        .child(panel),
+                )
+                .with_priority(2)
+            });
+
+        if submenu_deferred.is_none() {
+            self.submenu_bounds.set(None);
+        }
+
+        div()
+            .child(root_deferred)
+            .children(submenu_deferred)
+            .into_any_element()
     }
 }
 

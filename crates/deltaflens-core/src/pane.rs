@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use eyre::{Result, eyre};
 
 use crate::{Tab, TabContent, TabId};
@@ -125,6 +127,13 @@ impl Pane {
         if let Some(active) = self.active {
             self.active = Some(active.checked_sub(1).unwrap_or(self.tabs.len() - 1));
         }
+    }
+
+    /// Whether two or more tabs in this pane show the same content.
+    #[must_use]
+    pub fn has_duplicated_tabs(&self) -> bool {
+        let mut seen = HashSet::new();
+        self.tabs.iter().any(|tab| !seen.insert(tab.content()))
     }
 
     fn index_of(&self, id: TabId) -> Result<usize> {
@@ -377,5 +386,45 @@ mod tests {
         pane.activate_next_tab();
         pane.activate_previous_tab();
         assert_eq!(active_id(&pane), None);
+    }
+
+    #[test]
+    fn has_duplicated_tabs_detects_matching_content() {
+        let mut pane = Pane::default();
+        assert!(!pane.has_duplicated_tabs());
+
+        pane.add_tab(Tab::new(
+            TabId(0),
+            TabContent::Viewer {
+                path: PathBuf::from("a.jxl"),
+            },
+        ));
+        pane.add_tab(Tab::new(
+            TabId(1),
+            TabContent::Explorer {
+                dir: PathBuf::from("a.jxl"),
+            },
+        ));
+        pane.add_tab(Tab::new(TabId(2), TabContent::Settings));
+        assert!(!pane.has_duplicated_tabs());
+
+        pane.add_tab(Tab::new(
+            TabId(3),
+            TabContent::Viewer {
+                path: PathBuf::from("a.jxl"),
+            },
+        ));
+        assert!(pane.has_duplicated_tabs());
+
+        pane.close_tab(TabId(3)).unwrap();
+        assert!(!pane.has_duplicated_tabs());
+
+        pane.add_tab(Tab::new(
+            TabId(4),
+            TabContent::Explorer {
+                dir: PathBuf::from("a.jxl"),
+            },
+        ));
+        assert!(pane.has_duplicated_tabs());
     }
 }
