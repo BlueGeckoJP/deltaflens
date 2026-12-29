@@ -22,6 +22,7 @@ const SHOW_HIDDEN_FILES: &str = "show_hidden_files";
 const IMAGE_CACHE_MIB: &str = "image_cache_mib";
 const OPEN_COMMAND: &str = "open_command";
 const THEME: &str = "theme";
+const FOLDER_ICON: &str = "folder_icon";
 const VERTICAL_TABS: &str = "vertical_tabs";
 const HORIZONTAL_TABS: &str = "horizontal_tabs";
 const CLAMP_SHORT_ANIMATION_DELAYS: &str = "clamp_short_animation_delays";
@@ -49,6 +50,33 @@ impl ThemeChoice {
 
     fn from_name(name: &str) -> Option<Self> {
         [Self::System, Self::Dark, Self::Light]
+            .into_iter()
+            .find(|choice| choice.name() == name)
+    }
+}
+
+/// Which icon represents folders in the explorer and the vertical tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FolderIcon {
+    /// The icon of the system icon theme, falling back to the built-in one.
+    #[default]
+    System,
+    /// The simple icon drawn by the application.
+    Builtin,
+}
+
+impl FolderIcon {
+    /// The value in the settings file.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Builtin => "builtin",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        [Self::System, Self::Builtin]
             .into_iter()
             .find(|choice| choice.name() == name)
     }
@@ -98,6 +126,7 @@ pub struct Settings {
     /// `<path>` stands for the file.
     pub open_command: String,
     pub theme: ThemeChoice,
+    pub folder_icon: FolderIcon,
     pub vertical_tabs: VerticalTabs,
     /// Whether each pane has a tab bar at its top.
     pub horizontal_tabs: bool,
@@ -114,6 +143,7 @@ impl Default for Settings {
             image_cache_mib: 1024,
             open_command: platform::DEFAULT_OPEN_COMMAND.to_owned(),
             theme: ThemeChoice::default(),
+            folder_icon: FolderIcon::default(),
             vertical_tabs: VerticalTabs::default(),
             horizontal_tabs: true,
             clamp_short_animation_delays: true,
@@ -181,6 +211,11 @@ impl Settings {
                         .and_then(ThemeChoice::from_name)
                         .map(|theme| settings.theme = theme)
                         .ok_or_else(|| "\"system\", \"dark\" or \"light\"".to_owned()),
+                    FOLDER_ICON => value
+                        .and_then(Value::as_str)
+                        .and_then(FolderIcon::from_name)
+                        .map(|icon| settings.folder_icon = icon)
+                        .ok_or_else(|| "\"system\" or \"builtin\"".to_owned()),
                     VERTICAL_TABS => value
                         .and_then(Value::as_str)
                         .and_then(VerticalTabs::from_name)
@@ -242,6 +277,9 @@ impl Settings {
         }
         if current.theme != self.theme {
             set(&mut document, THEME, self.theme.name());
+        }
+        if current.folder_icon != self.folder_icon {
+            set(&mut document, FOLDER_ICON, self.folder_icon.name());
         }
         if current.vertical_tabs != self.vertical_tabs {
             set(&mut document, VERTICAL_TABS, self.vertical_tabs.name());
@@ -325,6 +363,7 @@ mod tests {
              image_cache_mib = 2048\n\
              open_command = \"gimp <path>\"\n\
              theme = \"light\"\n\
+             folder_icon = \"builtin\"\n\
              vertical_tabs = \"rail\"\n\
              horizontal_tabs = false\n\
              clamp_short_animation_delays = false\n",
@@ -337,6 +376,7 @@ mod tests {
                 image_cache_mib: 2048,
                 open_command: "gimp <path>".to_owned(),
                 theme: ThemeChoice::Light,
+                folder_icon: FolderIcon::Builtin,
                 vertical_tabs: VerticalTabs::Rail,
                 horizontal_tabs: false,
                 clamp_short_animation_delays: false,
@@ -390,6 +430,33 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(settings.merge_into("").unwrap(), "theme = \"dark\"\n");
+    }
+
+    #[test]
+    fn unknown_folder_icon_keeps_the_default() {
+        let (settings, errors) = Settings::parse("folder_icon = \"custom\"\n");
+        assert_eq!(settings.folder_icon, FolderIcon::System);
+        assert_eq!(
+            errors,
+            ["\"folder_icon\" must be \"system\" or \"builtin\". The default is used."]
+        );
+    }
+
+    #[test]
+    fn folder_icon_is_written_by_name() {
+        let settings = Settings {
+            folder_icon: FolderIcon::Builtin,
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.merge_into("").unwrap(),
+            "folder_icon = \"builtin\"\n"
+        );
+        let text = "folder_icon = \"builtin\"\n";
+        assert_eq!(
+            Settings::default().merge_into(text).unwrap(),
+            "folder_icon = \"system\"\n"
+        );
     }
 
     #[test]

@@ -170,9 +170,10 @@ impl WorkspaceView {
             .workspace
             .layout()
             .miniature(MINIATURE_WIDTH, MINIATURE_HEIGHT);
+        let scale_factor = window.scale_factor();
         // Truncation is intended; the value is small and positive.
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let thumbnail_size = (TILE_SIZE * window.scale_factor()).round() as u32;
+        let thumbnail_size = (TILE_SIZE * scale_factor).round() as u32;
         let groups = self.workspace.tab_groups();
         let tab_count = groups.iter().map(|group| group.tabs.len()).sum();
         let list = div()
@@ -190,9 +191,9 @@ impl WorkspaceView {
             )
             .children(groups.iter().map(|group| {
                 if rail {
-                    self.render_rail_group(group, &rects, thumbnail_size, cx)
+                    self.render_rail_group(group, &rects, thumbnail_size, scale_factor, cx)
                 } else {
-                    self.render_full_group(group, &rects, thumbnail_size, cx)
+                    self.render_full_group(group, &rects, thumbnail_size, scale_factor, cx)
                 }
             }));
         div()
@@ -328,6 +329,7 @@ impl WorkspaceView {
         group: &TabGroup,
         rects: &[(PaneId, Rect)],
         thumbnail_size: u32,
+        scale_factor: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = theme(cx);
@@ -352,13 +354,9 @@ impl WorkspaceView {
             .border_t_1()
             .border_color(theme.border)
             .child(Self::pane_behavior(header, group, cx))
-            .children(
-                group
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tab)| self.render_tile(group, index, tab, thumbnail_size, cx)),
-            )
+            .children(group.tabs.iter().enumerate().map(|(index, tab)| {
+                self.render_tile(group, index, tab, thumbnail_size, scale_factor, cx)
+            }))
             .into_any_element()
     }
 
@@ -370,6 +368,7 @@ impl WorkspaceView {
         index: usize,
         tab: &Tab,
         thumbnail_size: u32,
+        scale_factor: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = theme(cx);
@@ -405,7 +404,7 @@ impl WorkspaceView {
                     .size(px(TILE_SIZE))
                     .rounded(px(5.))
                     .bg(theme.element)
-                    .child(self.tab_icon(tab, TILE_SIZE, 5., thumbnail_size, cx)),
+                    .child(self.tab_icon(tab, TILE_SIZE, 5., thumbnail_size, scale_factor, cx)),
             );
         Self::tab_behavior(tile, group.pane_id, index, tab_id, label, cx).into_any_element()
     }
@@ -418,6 +417,7 @@ impl WorkspaceView {
         group: &TabGroup,
         rects: &[(PaneId, Rect)],
         thumbnail_size: u32,
+        scale_factor: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = theme(cx);
@@ -511,13 +511,9 @@ impl WorkspaceView {
             .pb_2()
             .child(Self::pane_behavior(header, group, cx))
             .when(!collapsed, |this| {
-                this.children(
-                    group
-                        .tabs
-                        .iter()
-                        .enumerate()
-                        .map(|(index, tab)| self.render_row(group, index, tab, thumbnail_size, cx)),
-                )
+                this.children(group.tabs.iter().enumerate().map(|(index, tab)| {
+                    self.render_row(group, index, tab, thumbnail_size, scale_factor, cx)
+                }))
             })
             .into_any_element()
     }
@@ -531,6 +527,7 @@ impl WorkspaceView {
         index: usize,
         tab: &Tab,
         thumbnail_size: u32,
+        scale_factor: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = theme(cx);
@@ -571,7 +568,7 @@ impl WorkspaceView {
                         .bg(theme.accent),
                 )
             })
-            .child(self.tab_icon(tab, ROW_ICON_SIZE, 2., thumbnail_size, cx))
+            .child(self.tab_icon(tab, ROW_ICON_SIZE, 2., thumbnail_size, scale_factor, cx))
             .child(div().flex_1().min_w_0().truncate().child(label.clone()))
             .child(
                 div()
@@ -601,6 +598,7 @@ impl WorkspaceView {
         size: f32,
         radius: f32,
         thumbnail_size: u32,
+        scale_factor: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = theme(cx);
@@ -629,14 +627,37 @@ impl WorkspaceView {
                         .into_any_element(),
                 }
             }
-            TabContent::Explorer { .. } => div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .size(px(size))
-                .child(folder_icon(size * 0.8, theme.folder, false))
-                .into_any_element(),
+            TabContent::Explorer { .. } => {
+                let choice = self.settings.read(cx).settings().folder_icon;
+                // Keep padding inside the rail tile, while full-mode rows use
+                // the exact 16 px grid size.
+                let system_size = if size > ROW_ICON_SIZE {
+                    size * 0.8
+                } else {
+                    size
+                };
+                let icon = match crate::folder_icon::folder_icon_image(
+                    choice,
+                    system_size,
+                    scale_factor,
+                    cx,
+                ) {
+                    Some(image) => img(image)
+                        .flex_shrink_0()
+                        .size(px(system_size))
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                    None => folder_icon(size * 0.8, theme.folder, false).into_any_element(),
+                };
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .size(px(size))
+                    .child(icon)
+                    .into_any_element()
+            }
             TabContent::Settings => {
                 line_icon(SETTINGS_LINES, ROW_ICON_SIZE, theme.text_muted).into_any_element()
             }

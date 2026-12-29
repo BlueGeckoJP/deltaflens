@@ -1,4 +1,6 @@
-use deltaflens_core::{IMAGE_CACHE_MIBS, Settings, THUMBNAIL_SIZES, ThemeChoice, VerticalTabs};
+use deltaflens_core::{
+    FolderIcon, IMAGE_CACHE_MIBS, Settings, THUMBNAIL_SIZES, ThemeChoice, VerticalTabs,
+};
 use gpui::{AnyElement, Context, Entity, SharedString, Window, div, prelude::*, px};
 
 use crate::{
@@ -79,6 +81,36 @@ impl SettingsView {
                 .child(option("theme-system", "System", ThemeChoice::System))
                 .child(option("theme-dark", "Dark", ThemeChoice::Dark))
                 .child(option("theme-light", "Light", ThemeChoice::Light)),
+        )
+    }
+
+    /// System icon theme or the built-in drawn folder icon.
+    fn render_folder_icon(
+        choice: FolderIcon,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let option = |id: &'static str, label: &'static str, value: FolderIcon| {
+            button(
+                id,
+                label,
+                true,
+                choice == value,
+                theme,
+                cx.listener(move |this, _, _, cx| this.change(|s| s.folder_icon = value, cx)),
+            )
+        };
+        row(
+            "Folder icon",
+            div()
+                .flex()
+                .gap_2()
+                .child(option("folder-icon-system", "System", FolderIcon::System))
+                .child(option(
+                    "folder-icon-builtin",
+                    "Built-in",
+                    FolderIcon::Builtin,
+                )),
         )
     }
 
@@ -197,6 +229,7 @@ impl Render for SettingsView {
                     .child(error)
             }))
             .child(Self::render_theme(settings.theme, &theme, cx))
+            .child(Self::render_folder_icon(settings.folder_icon, &theme, cx))
             .child(Self::render_vertical_tabs(
                 settings.vertical_tabs,
                 &theme,

@@ -1,10 +1,12 @@
 //! Linux, following the freedesktop standards.
 
 mod dmabuf;
+mod icon_theme;
 mod instance;
 mod thumbnail_cache;
 
 pub use self::dmabuf::*;
+pub use self::icon_theme::{IconTheme, recolor_svg_text};
 
 use std::{
     ffi::{OsStr, OsString},

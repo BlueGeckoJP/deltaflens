@@ -47,7 +47,9 @@ pub use playback::{
 };
 pub use preset::Preset;
 pub use session::Session;
-pub use settings::{IMAGE_CACHE_MIBS, Settings, THUMBNAIL_SIZES, ThemeChoice, VerticalTabs};
+pub use settings::{
+    FolderIcon, IMAGE_CACHE_MIBS, Settings, THUMBNAIL_SIZES, ThemeChoice, VerticalTabs,
+};
 pub use tab::{Tab, TabContent};
 pub use tiles::{TileRect, cut_tiles, overview_size, tile_rects, visible_tiles};
 pub use video::{

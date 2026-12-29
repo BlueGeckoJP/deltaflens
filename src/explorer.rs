@@ -525,14 +525,17 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> Vec<impl IntoElement + use<>> {
         let icon_size = self.icon_size(cx);
+        let scale_factor = window.scale_factor();
         // Truncation is intended; the value is small and positive.
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let thumbnail_size = (icon_size * window.scale_factor()).round() as u32;
+        let thumbnail_size = (icon_size * scale_factor).round() as u32;
         rows.map(|row| {
             let start = row * columns;
             let end = (start + columns).min(self.entries.len());
             div().flex().px(px(GRID_PADDING)).children(
-                (start..end).map(|index| self.render_cell(index, icon_size, thumbnail_size, cx)),
+                (start..end).map(|index| {
+                    self.render_cell(index, icon_size, scale_factor, thumbnail_size, cx)
+                }),
             )
         })
         .collect()
@@ -542,6 +545,7 @@ impl Explorer {
         &self,
         index: usize,
         icon_size: f32,
+        scale_factor: f32,
         thumbnail_size: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -555,7 +559,17 @@ impl Explorer {
         let name_for_preview = name.clone();
         let theme = theme(cx);
         let icon = match entry.kind {
-            EntryKind::Folder => folder_icon(icon_size, theme.folder, true).into_any_element(),
+            EntryKind::Folder => {
+                let choice = self.settings.read(cx).settings().folder_icon;
+                match crate::folder_icon::folder_icon_image(choice, icon_size, scale_factor, cx) {
+                    Some(image) => img(image)
+                        .flex_shrink_0()
+                        .size(px(icon_size))
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                    None => folder_icon(icon_size, theme.folder, true).into_any_element(),
+                }
+            }
             EntryKind::Image => self
                 .render_thumbnail(entry, icon_size, thumbnail_size, &theme, cx)
                 .0

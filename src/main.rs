@@ -1,5 +1,6 @@
 mod explorer;
 mod file_actions;
+mod folder_icon;
 mod images;
 mod menu;
 mod playback;

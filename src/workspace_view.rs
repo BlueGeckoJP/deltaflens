@@ -19,6 +19,7 @@ use gpui::{
 
 use crate::{
     explorer::{DraggedImage, Explorer, ExplorerEvent},
+    folder_icon::FolderIcons,
     images::Images,
     menu::{ContextMenu, Menu},
     settings::SettingsStore,
@@ -260,6 +261,7 @@ impl WorkspaceView {
         .detach();
         let theme = Theme::for_choice(settings.read(cx).settings().theme, window.appearance());
         cx.set_global(theme);
+        cx.set_global(FolderIcons::new());
         let context_menu = cx.new(|_| ContextMenu::default());
         let close_menu_on_key = close_menu_on_key(&context_menu, window, cx);
         let thumbnails = cx.new(Thumbnails::new);
