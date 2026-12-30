@@ -12,7 +12,7 @@ use deltaflens_core::{
 use eyre::{Result, eyre};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Div, DragMoveEvent, ElementId,
-    Entity, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Entity, ExternalPaths, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathPromptOptions, Pixels, Point, Rgba, SharedString, Stateful, Subscription, Window, actions,
     canvas, div, prelude::*, px, relative,
 };
@@ -225,8 +225,11 @@ pub struct WorkspaceView {
     context_menu: Entity<ContextMenu>,
     /// Closes the menu when a key is pressed in the window.
     _close_menu_on_key: Subscription,
-    /// Where a tab or image dragged over a pane would go.
+    /// Where a tab, image, or external drop dragged over a pane would go.
     drop_target: Option<(PaneId, DropZone)>,
+    /// Cached result of checking whether the active external drag has any
+    /// openable path, to avoid hitting the filesystem on every mouse move.
+    external_drop_accepted: Option<(ExternalPaths, bool)>,
     /// The session last saved or tried to, to save it again only when it
     /// changes. `None` until the session is restored, so that the saved one
     /// is not replaced before.
@@ -284,6 +287,7 @@ impl WorkspaceView {
             context_menu,
             _close_menu_on_key: close_menu_on_key,
             drop_target: None,
+            external_drop_accepted: None,
             saved_session: None,
             shown_vertical_tabs: VerticalTabs::Rail,
             collapsed_panes: HashSet::new(),
@@ -911,22 +915,28 @@ impl WorkspaceView {
     }
 
     /// Remembers where a tab or image dragged over `pane_id` would go, from the
-    /// mouse at `position` and the pane's content at `bounds`.
+    /// mouse at `position` and the pane's content at `bounds`. Only allows
+    /// edge splits when `can_split` is true.
     fn update_drop_target(
         &mut self,
         pane_id: PaneId,
         bounds: Bounds<Pixels>,
         position: Point<Pixels>,
+        can_split: bool,
         cx: &mut Context<Self>,
     ) {
         let target = if bounds.contains(&position) {
-            let offset = position - bounds.origin;
-            let zone = drop_zone(
-                f32::from(bounds.size.width),
-                f32::from(bounds.size.height),
-                f32::from(offset.x),
-                f32::from(offset.y),
-            );
+            let zone = if can_split {
+                let offset = position - bounds.origin;
+                drop_zone(
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                    f32::from(offset.x),
+                    f32::from(offset.y),
+                )
+            } else {
+                DropZone::Center
+            };
             Some((pane_id, zone))
         } else if self.drop_target.is_some_and(|(id, _)| id == pane_id) {
             None
@@ -983,6 +993,71 @@ impl WorkspaceView {
             DropZone::Edge(side) => self.workspace.open_tab_in_split(pane_id, side, content),
         };
         if let Err(error) = result {
+            tracing::error!("{error:#}");
+        }
+        self.sync_views(window, cx);
+    }
+
+    fn accepts_external_drop(&mut self, paths: &ExternalPaths) -> bool {
+        if let Some((cached, accepted)) = &self.external_drop_accepted
+            && cached == paths
+        {
+            return *accepted;
+        }
+        let accepted = accepts_external_drop(paths);
+        self.external_drop_accepted = Some((paths.clone(), accepted));
+        accepted
+    }
+
+    /// Opens files and folders dropped from outside the app on the content of
+    /// `pane_id`, or in a single new pane split off on the edge they were
+    /// dropped on.
+    fn drop_external_paths_on_pane(
+        &mut self,
+        paths: &ExternalPaths,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let zone = self.take_drop_zone(pane_id);
+        let contents: Vec<TabContent> = paths
+            .paths()
+            .iter()
+            .filter_map(|path| TabContent::from_drop_path(path))
+            .collect();
+        if contents.is_empty() {
+            cx.notify();
+            return;
+        }
+        let result = match zone {
+            DropZone::Center => self.workspace.open_tabs(pane_id, contents),
+            DropZone::Edge(side) => self.workspace.open_tabs_in_split(pane_id, side, contents),
+        };
+        if let Err(error) = result {
+            tracing::error!("{error:#}");
+        }
+        self.sync_views(window, cx);
+    }
+
+    /// Opens files and folders dropped from outside the app as new tabs
+    /// starting at `index` in `pane_id`.
+    fn open_external_paths_at(
+        &mut self,
+        paths: &ExternalPaths,
+        pane_id: PaneId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let contents: Vec<TabContent> = paths
+            .paths()
+            .iter()
+            .filter_map(|path| TabContent::from_drop_path(path))
+            .collect();
+        if contents.is_empty() {
+            return;
+        }
+        if let Err(error) = self.workspace.open_tabs_at(pane_id, index, contents) {
             tracing::error!("{error:#}");
         }
         self.sync_views(window, cx);
@@ -1624,8 +1699,8 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// The content of a pane, which takes tabs and images dropped on it, with
-    /// `marks` over it.
+    /// The content of a pane, which takes tabs, images, and external files or
+    /// folders dropped on it, with `marks` over it.
     fn render_pane_content(
         &self,
         pane_id: PaneId,
@@ -1644,12 +1719,42 @@ impl WorkspaceView {
             .relative()
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
-                    this.update_drop_target(pane_id, event.bounds, event.event.position, cx);
+                    let can_split = this
+                        .workspace
+                        .can_split_on_drop(pane_id, Some(event.drag(cx).tab_id));
+                    this.update_drop_target(
+                        pane_id,
+                        event.bounds,
+                        event.event.position,
+                        can_split,
+                        cx,
+                    );
                 }),
             )
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<DraggedImage>, _, cx| {
-                    this.update_drop_target(pane_id, event.bounds, event.event.position, cx);
+                    let can_split = this.workspace.can_split_on_drop(pane_id, None);
+                    this.update_drop_target(
+                        pane_id,
+                        event.bounds,
+                        event.event.position,
+                        can_split,
+                        cx,
+                    );
+                }),
+            )
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    if this.accepts_external_drop(event.drag(cx)) {
+                        let can_split = this.workspace.can_split_on_drop(pane_id, None);
+                        this.update_drop_target(
+                            pane_id,
+                            event.bounds,
+                            event.event.position,
+                            can_split,
+                            cx,
+                        );
+                    }
                 }),
             )
             .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
@@ -1660,6 +1765,9 @@ impl WorkspaceView {
                     this.drop_image_on_pane(dragged, pane_id, window, cx);
                 }),
             )
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.drop_external_paths_on_pane(paths, pane_id, window, cx);
+            }))
             .child(content)
             .when(marks.focused, |this| {
                 this.child(
@@ -1928,9 +2036,9 @@ impl WorkspaceView {
 
     /// Makes `element` act as the tab at `index` of `pane_id`, wherever it is
     /// shown. Clicking it activates the tab, and dragging it moves the tab.
-    /// A tab or image dropped on it goes where the tab is, in any pane.
-    /// Right-clicking it opens the menu of the tab, and middle-clicking it
-    /// closes the tab.
+    /// A tab, image, or external drop dropped on it goes where the tab is, in
+    /// any pane. Right-clicking it opens the menu of the tab, and
+    /// middle-clicking it closes the tab.
     fn tab_behavior(
         element: Stateful<Div>,
         pane_id: PaneId,
@@ -1944,8 +2052,8 @@ impl WorkspaceView {
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.activate_tab(pane_id, tab_id, cx);
             }))
-            // Dragging a tab moves it; dropping it (or an image) on a tab puts
-            // it where that tab is, in any pane.
+            // Dragging a tab moves it; dropping it (or an image or external
+            // paths) on a tab puts it where that tab is, in any pane.
             .on_drag(DraggedTab { tab_id, label }, |dragged, _, _, cx| {
                 cx.new(|_| DragPreview {
                     label: Some(dragged.label.clone()),
@@ -1953,6 +2061,13 @@ impl WorkspaceView {
             })
             .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_target))
             .drag_over::<DraggedImage>(move |style, _, _, _| style.bg(drop_target))
+            .drag_over::<ExternalPaths>(move |style, paths, _, _| {
+                if accepts_external_drop(paths) {
+                    style.bg(drop_target)
+                } else {
+                    style
+                }
+            })
             .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
                 this.move_tab(dragged, pane_id, index, cx);
             }))
@@ -1961,6 +2076,9 @@ impl WorkspaceView {
                     this.open_image_at(dragged, pane_id, index, window, cx);
                 }),
             )
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.open_external_paths_at(paths, pane_id, index, window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -2031,6 +2149,13 @@ impl WorkspaceView {
             .h_full()
             .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(theme.drop_target))
             .drag_over::<DraggedImage>(move |style, _, _, _| style.bg(theme.drop_target))
+            .drag_over::<ExternalPaths>(move |style, paths, _, _| {
+                if accepts_external_drop(paths) {
+                    style.bg(theme.drop_target)
+                } else {
+                    style
+                }
+            })
             .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
                 this.move_tab(dragged, pane_id, tab_count, cx);
             }))
@@ -2039,6 +2164,9 @@ impl WorkspaceView {
                     this.open_image_at(dragged, pane_id, tab_count, window, cx);
                 }),
             )
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.open_external_paths_at(paths, pane_id, tab_count, window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -2100,6 +2228,13 @@ fn tab_name(tab: &Tab) -> String {
         .into_owned()
 }
 
+pub(super) fn accepts_external_drop(paths: &ExternalPaths) -> bool {
+    paths
+        .paths()
+        .iter()
+        .any(|path| TabContent::accepts_drop_path(path))
+}
+
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_title(window);
@@ -2108,6 +2243,7 @@ impl Render for WorkspaceView {
         // A drag that ended outside every pane leaves nothing to show.
         if !cx.has_active_drag() {
             self.drop_target = None;
+            self.external_drop_accepted = None;
         }
         let vertical_tabs = self.vertical_tabs(cx);
         let vertical_shown = vertical_tabs != VerticalTabs::Off;

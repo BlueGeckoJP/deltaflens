@@ -3,11 +3,14 @@
 
 use deltaflens_core::{PaneId, Rect, Tab, TabContent, TabGroup, VerticalTabs};
 use gpui::{
-    AnyElement, ClickEvent, Context, ElementId, MouseButton, MouseDownEvent, ObjectFit, Pixels,
-    Rgba, SharedString, Window, canvas, div, img, prelude::*, px,
+    AnyElement, ClickEvent, Context, ElementId, ExternalPaths, MouseButton, MouseDownEvent,
+    ObjectFit, Pixels, Rgba, SharedString, Window, canvas, div, img, prelude::*, px,
 };
 
-use super::{ANCHOR_LINES, DraggedTab, NewTab, TAB_BAR_HEIGHT, WorkspaceView, tab_name};
+use super::{
+    ANCHOR_LINES, DraggedTab, NewTab, TAB_BAR_HEIGHT, WorkspaceView, accepts_external_drop,
+    tab_name,
+};
 use crate::{
     explorer::{DraggedImage, folder_icon},
     theme::{Theme, theme},
@@ -297,7 +300,8 @@ impl WorkspaceView {
     }
 
     /// Makes `element` stand for the pane of `group`: clicking it focuses the
-    /// pane, and a tab or image dropped on it goes to the end of the pane.
+    /// pane, and a tab, image, or external drop dropped on it goes to the end
+    /// of the pane.
     fn pane_behavior(
         element: gpui::Stateful<gpui::Div>,
         group: &TabGroup,
@@ -312,6 +316,13 @@ impl WorkspaceView {
             }))
             .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_target))
             .drag_over::<DraggedImage>(move |style, _, _, _| style.bg(drop_target))
+            .drag_over::<ExternalPaths>(move |style, paths, _, _| {
+                if accepts_external_drop(paths) {
+                    style.bg(drop_target)
+                } else {
+                    style
+                }
+            })
             .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
                 this.move_tab(dragged, pane_id, end, cx);
             }))
@@ -320,6 +331,9 @@ impl WorkspaceView {
                     this.open_image_at(dragged, pane_id, end, window, cx);
                 }),
             )
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.open_external_paths_at(paths, pane_id, end, window, cx);
+            }))
     }
 
     /// A pane in the rail: the miniature of the layout, then a tile for each

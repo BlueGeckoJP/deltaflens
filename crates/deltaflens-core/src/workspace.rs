@@ -478,8 +478,26 @@ impl Workspace {
         self.close_pane_if_empty(from)
     }
 
+    /// Whether dropping onto an edge of `target` would split it into a new
+    /// pane rather than using `target` as is.
+    ///
+    /// An empty pane does not split, and a pane whose only tab is `dragged_tab`
+    /// would close as soon as that tab moved out.
+    #[must_use]
+    pub fn can_split_on_drop(&self, target: PaneId, dragged_tab: Option<TabId>) -> bool {
+        let Ok(pane) = self.pane(target) else {
+            return false;
+        };
+        match pane.tabs() {
+            [] => false,
+            [only] => dragged_tab != Some(only.id()),
+            _ => true,
+        }
+    }
+
     /// Splits `target` toward `side` and moves the tab into the new pane, which
-    /// is focused. A pane left without tabs is closed.
+    /// is focused. If `target` is empty, moves the tab directly into `target`
+    /// without splitting. A pane left without tabs is closed.
     ///
     /// # Errors
     ///
@@ -492,13 +510,18 @@ impl Workspace {
     ) -> Result<PaneId> {
         self.pane_of_tab(tab_id)
             .ok_or_else(|| eyre!("tab {tab_id:?} is not open"))?;
+        if self.pane(target)?.tabs().is_empty() {
+            self.move_tab(tab_id, target, None)?;
+            return Ok(target);
+        }
         let new_id = self.split_empty(target, side)?;
         self.move_tab(tab_id, new_id, None)?;
         Ok(new_id)
     }
 
     /// Splits `target` toward `side` and opens `content` in the new pane, which
-    /// is focused.
+    /// is focused. If `target` is empty, opens `content` directly in `target`
+    /// without splitting.
     ///
     /// # Errors
     ///
@@ -509,9 +532,44 @@ impl Workspace {
         side: Side,
         content: TabContent,
     ) -> Result<TabId> {
+        if self.pane(target)?.tabs().is_empty() {
+            self.focused_pane = target;
+            return self.open_tab(target, content);
+        }
         let new_id = self.split_empty(target, side)?;
         self.focused_pane = new_id;
         self.open_tab(new_id, content)
+    }
+
+    /// Splits `target` toward `side` and opens every item of `contents` in
+    /// the new pane, which is focused. If `target` is empty, opens them
+    /// directly in `target` without splitting. Does nothing if `contents` is
+    /// empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `target` does not exist.
+    pub fn open_tabs_in_split(
+        &mut self,
+        target: PaneId,
+        side: Side,
+        contents: impl IntoIterator<Item = TabContent>,
+    ) -> Result<Vec<TabId>> {
+        let empty_target = self.pane(target)?.tabs().is_empty();
+        let mut contents = contents.into_iter().peekable();
+        if contents.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        if empty_target {
+            return self.open_tabs(target, contents);
+        }
+        let new_id = self.split_empty(target, side)?;
+        self.focused_pane = new_id;
+        let mut ids = Vec::new();
+        for content in contents {
+            ids.push(self.open_tab(new_id, content)?);
+        }
+        Ok(ids)
     }
 
     /// Splits `target` toward `side` with a new, empty pane.
@@ -580,6 +638,56 @@ impl Workspace {
         let tab_id = TabId(self.allocate_id());
         self.pane_mut(pane_id)?.add_tab(Tab::new(tab_id, content));
         Ok(tab_id)
+    }
+
+    /// Opens `contents` as new tabs in `pane_id` to the right of its active
+    /// tab, keeping their order, and focuses `pane_id` unless `contents` is
+    /// empty. The last opened tab becomes active.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no pane with `pane_id`.
+    pub fn open_tabs(
+        &mut self,
+        pane_id: PaneId,
+        contents: impl IntoIterator<Item = TabContent>,
+    ) -> Result<Vec<TabId>> {
+        self.pane(pane_id)?;
+        let mut ids = Vec::new();
+        for content in contents {
+            ids.push(self.open_tab(pane_id, content)?);
+        }
+        if !ids.is_empty() {
+            self.focused_pane = pane_id;
+        }
+        Ok(ids)
+    }
+
+    /// Opens `contents` as new tabs in `pane_id` starting at `index` (clamped
+    /// to the end), keeping their order, and focuses `pane_id` unless
+    /// `contents` is empty. The last opened tab becomes active.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no pane with `pane_id`.
+    pub fn open_tabs_at(
+        &mut self,
+        pane_id: PaneId,
+        index: usize,
+        contents: impl IntoIterator<Item = TabContent>,
+    ) -> Result<Vec<TabId>> {
+        let start = index.min(self.pane(pane_id)?.tabs().len());
+        let mut ids = Vec::new();
+        for (pos, content) in (start..).zip(contents) {
+            let tab_id = TabId(self.allocate_id());
+            self.pane_mut(pane_id)?
+                .insert_tab(pos, Tab::new(tab_id, content));
+            ids.push(tab_id);
+        }
+        if !ids.is_empty() {
+            self.focused_pane = pane_id;
+        }
+        Ok(ids)
     }
 
     /// Opens a tab that shows what the tab shows and activates it. It goes
@@ -1732,5 +1840,160 @@ mod tests {
             .map(Tab::id)
             .collect();
         assert_eq!(remaining, vec![a1, b1]);
+    }
+
+    #[test]
+    fn open_tabs_inserts_in_order_and_focuses_pane() {
+        let mut workspace = Workspace::new();
+        let left = workspace.focused_pane();
+        let a = workspace.open_tab(left, viewer("a.jxl")).unwrap();
+        let b = workspace.open_tab(left, viewer("b.jxl")).unwrap();
+        workspace.activate_tab(a).unwrap();
+        let right = workspace.split_pane(left, Axis::Horizontal).unwrap();
+        assert_eq!(workspace.focused_pane(), right);
+
+        assert_eq!(workspace.open_tabs(left, Vec::new()).unwrap(), []);
+        assert_eq!(workspace.focused_pane(), right);
+        assert!(workspace.open_tabs(PaneId(99), Vec::new()).is_err());
+
+        let opened = workspace
+            .open_tabs(left, [viewer("c.jxl"), viewer("d.jxl")])
+            .unwrap();
+        assert_eq!(workspace.focused_pane(), left);
+        let pane = workspace.pane(left).unwrap();
+        let ids: Vec<_> = pane.tabs().iter().map(Tab::id).collect();
+        assert_eq!(ids, vec![a, opened[0], opened[1], b]);
+        assert_eq!(pane.active_tab().map(Tab::id), Some(opened[1]));
+    }
+
+    #[test]
+    fn open_tabs_at_inserts_at_clamped_index_and_focuses_pane() {
+        let mut workspace = Workspace::new();
+        let left = workspace.focused_pane();
+        let right = workspace.split_pane(left, Axis::Horizontal).unwrap();
+
+        assert_eq!(workspace.open_tabs_at(left, 0, Vec::new()).unwrap(), []);
+        assert_eq!(workspace.focused_pane(), right);
+        assert!(workspace.open_tabs_at(PaneId(99), 0, Vec::new()).is_err());
+
+        let first = workspace
+            .open_tabs_at(left, 0, [viewer("a.jxl"), viewer("d.jxl")])
+            .unwrap();
+        assert_eq!(workspace.focused_pane(), left);
+        assert_eq!(
+            workspace.pane(left).unwrap().active_tab().map(Tab::id),
+            Some(first[1])
+        );
+
+        let middle = workspace
+            .open_tabs_at(left, 1, [viewer("b.jxl"), viewer("c.jxl")])
+            .unwrap();
+        let end = workspace.open_tabs_at(left, 99, [viewer("e.jxl")]).unwrap();
+
+        let pane = workspace.pane(left).unwrap();
+        let ids: Vec<_> = pane.tabs().iter().map(Tab::id).collect();
+        assert_eq!(ids, vec![first[0], middle[0], middle[1], first[1], end[0]]);
+        assert_eq!(pane.active_tab().map(Tab::id), Some(end[0]));
+    }
+
+    #[test]
+    fn open_tabs_in_split_creates_one_pane_for_all_tabs() {
+        let mut workspace = Workspace::new();
+        let original = workspace.focused_pane();
+        workspace
+            .open_tab(original, viewer("existing.jxl"))
+            .unwrap();
+
+        assert_eq!(
+            workspace
+                .open_tabs_in_split(original, Side::Right, Vec::new())
+                .unwrap(),
+            []
+        );
+        assert_eq!(workspace.layout().pane_ids().len(), 1);
+        assert_eq!(workspace.focused_pane(), original);
+        assert!(
+            workspace
+                .open_tabs_in_split(PaneId(99), Side::Right, Vec::new())
+                .is_err()
+        );
+
+        let opened = workspace
+            .open_tabs_in_split(
+                original,
+                Side::Right,
+                [viewer("1.jxl"), viewer("2.jxl"), viewer("3.jxl")],
+            )
+            .unwrap();
+        let pane_ids = workspace.layout().pane_ids();
+        assert_eq!(pane_ids.len(), 2);
+        let new_pane = workspace.focused_pane();
+        assert_ne!(new_pane, original);
+
+        let pane = workspace.pane(new_pane).unwrap();
+        let ids: Vec<_> = pane.tabs().iter().map(Tab::id).collect();
+        assert_eq!(ids, opened);
+        assert_eq!(pane.active_tab().map(Tab::id), Some(opened[2]));
+    }
+
+    #[test]
+    fn can_split_on_drop_rejects_empty_missing_and_sole_self_tab() {
+        let mut workspace = Workspace::new();
+        let first = workspace.focused_pane();
+        assert!(!workspace.can_split_on_drop(first, None));
+        assert!(!workspace.can_split_on_drop(PaneId(99), None));
+
+        let a = workspace.open_tab(first, viewer("a.jxl")).unwrap();
+        assert!(!workspace.can_split_on_drop(first, Some(a)));
+        assert!(workspace.can_split_on_drop(first, None));
+        assert!(workspace.can_split_on_drop(first, Some(TabId(99))));
+
+        let b = workspace.open_tab(first, viewer("b.jxl")).unwrap();
+        assert!(workspace.can_split_on_drop(first, Some(a)));
+        assert!(workspace.can_split_on_drop(first, Some(b)));
+    }
+
+    #[test]
+    fn open_tab_in_split_into_empty_pane_does_not_split() {
+        let mut workspace = Workspace::new();
+        let empty = workspace.focused_pane();
+        let tab = workspace
+            .open_tab_in_split(empty, Side::Right, viewer("a.jxl"))
+            .unwrap();
+        assert_eq!(workspace.layout().pane_ids(), vec![empty]);
+        assert_eq!(workspace.focused_pane(), empty);
+        assert_eq!(workspace.pane_of_tab(tab), Some(empty));
+        assert_eq!(contents(&workspace, empty), [viewer("a.jxl")]);
+    }
+
+    #[test]
+    fn open_tabs_in_split_into_empty_pane_does_not_split() {
+        let mut workspace = Workspace::new();
+        let empty = workspace.focused_pane();
+        let opened = workspace
+            .open_tabs_in_split(empty, Side::Right, [viewer("a.jxl"), viewer("b.jxl")])
+            .unwrap();
+        assert_eq!(workspace.layout().pane_ids(), vec![empty]);
+        assert_eq!(workspace.focused_pane(), empty);
+        let pane = workspace.pane(empty).unwrap();
+        let ids: Vec<_> = pane.tabs().iter().map(Tab::id).collect();
+        assert_eq!(ids, opened);
+        assert_eq!(pane.active_tab().map(Tab::id), Some(opened[1]));
+    }
+
+    #[test]
+    fn move_tab_to_split_into_empty_pane_does_not_split() {
+        let mut workspace = Workspace::new();
+        let source = workspace.focused_pane();
+        let empty = workspace.split_pane(source, Axis::Horizontal).unwrap();
+        let only = workspace.open_tab(source, viewer("a.jxl")).unwrap();
+
+        let target = workspace
+            .move_tab_to_split(only, empty, Side::Left)
+            .unwrap();
+        assert_eq!(target, empty);
+        assert_eq!(workspace.layout().pane_ids(), vec![empty]);
+        assert_eq!(workspace.focused_pane(), empty);
+        assert_eq!(contents(&workspace, empty), [viewer("a.jxl")]);
     }
 }
