@@ -4,7 +4,7 @@ use std::{
 };
 
 use deltaflens_core::{
-    Entry, EntryKind, History, Sort, SortKey, SortOrder, list_entries, sort_entries,
+    Entry, EntryKind, History, Sort, SortKey, SortOrder, TabContent, list_entries, sort_entries,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, EventEmitter, MouseButton,
@@ -44,17 +44,35 @@ const EMPTY_FOLDER: &str = if cfg!(feature = "video") {
     "No folders or images"
 };
 
-/// An image or a video being dragged from the explorer, to open it in a pane.
-pub struct DraggedImage {
+/// A folder, image, or video being dragged from the explorer, to open it in
+/// a pane.
+pub struct DraggedEntry {
     pub path: PathBuf,
+    pub is_folder: bool,
 }
 
-/// The name of the dragged image or video, following the mouse.
-struct DraggedImagePreview {
+impl DraggedEntry {
+    /// The tab content that dropping this entry opens.
+    #[must_use]
+    pub fn tab_content(&self) -> TabContent {
+        if self.is_folder {
+            TabContent::Explorer {
+                dir: self.path.clone(),
+            }
+        } else {
+            TabContent::Viewer {
+                path: self.path.clone(),
+            }
+        }
+    }
+}
+
+/// The name of the dragged folder, image, or video, following the mouse.
+struct DraggedEntryPreview {
     name: SharedString,
 }
 
-impl Render for DraggedImagePreview {
+impl Render for DraggedEntryPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         div()
@@ -406,7 +424,12 @@ impl Explorer {
                     || dir.to_string_lossy().into_owned(),
                     |name| name.to_string_lossy().into_owned(),
                 );
+                let label = SharedString::from(name);
                 let target = dir.to_path_buf();
+                let dragged = DraggedEntry {
+                    path: target.clone(),
+                    is_folder: true,
+                };
                 div()
                     .flex()
                     .flex_shrink_0()
@@ -426,10 +449,14 @@ impl Explorer {
                                 theme.text_muted
                             })
                             .hover(move |style| style.bg(theme.element))
-                            .child(name)
+                            .child(label.clone())
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.navigate(target.clone(), cx);
-                            })),
+                            }))
+                            .on_drag(dragged, move |_, _, _, cx| {
+                                let name = label.clone();
+                                cx.new(|_| DraggedEntryPreview { name })
+                            }),
                     )
             }))
     }
@@ -626,16 +653,19 @@ impl Explorer {
                     this.open_entry(index, cx);
                 }
             }))
-            .when(entry.kind != EntryKind::Folder, |this| {
-                let dragged = DraggedImage {
+            .on_drag(
+                DraggedEntry {
                     path: entry.path.clone(),
-                };
-                let name = SharedString::from(name_for_preview);
-                this.on_drag(dragged, move |_, _, _, cx| {
-                    let name = name.clone();
-                    cx.new(|_| DraggedImagePreview { name })
-                })
-            })
+                    is_folder: entry.kind == EntryKind::Folder,
+                },
+                {
+                    let name = SharedString::from(name_for_preview);
+                    move |_, _, _, cx| {
+                        let name = name.clone();
+                        cx.new(|_| DraggedEntryPreview { name })
+                    }
+                },
+            )
             .on_mouse_down(MouseButton::Right, {
                 let path = entry.path.clone();
                 let kind = entry.kind;

@@ -12,7 +12,7 @@ use super::{
     tab_name,
 };
 use crate::{
-    explorer::{DraggedImage, folder_icon},
+    explorer::{DraggedEntry, folder_icon},
     theme::{Theme, theme},
     thumbnails::ThumbnailKey,
     window_frame::{self, ROUNDING},
@@ -300,7 +300,7 @@ impl WorkspaceView {
     }
 
     /// Makes `element` stand for the pane of `group`: clicking it focuses the
-    /// pane, and a tab, image, or external drop dropped on it goes to the end
+    /// pane, and a tab, entry, or external drop dropped on it goes to the end
     /// of the pane.
     fn pane_behavior(
         element: gpui::Stateful<gpui::Div>,
@@ -315,7 +315,7 @@ impl WorkspaceView {
                 this.focus_pane(pane_id, cx);
             }))
             .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_target))
-            .drag_over::<DraggedImage>(move |style, _, _, _| style.bg(drop_target))
+            .drag_over::<DraggedEntry>(move |style, _, _, _| style.bg(drop_target))
             .drag_over::<ExternalPaths>(move |style, paths, _, _| {
                 if accepts_external_drop(paths) {
                     style.bg(drop_target)
@@ -327,8 +327,8 @@ impl WorkspaceView {
                 this.move_tab(dragged, pane_id, end, cx);
             }))
             .on_drop(
-                cx.listener(move |this, dragged: &DraggedImage, window, cx| {
-                    this.open_image_at(dragged, pane_id, end, window, cx);
+                cx.listener(move |this, dragged: &DraggedEntry, window, cx| {
+                    this.open_entry_at(dragged, pane_id, end, window, cx);
                 }),
             )
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
