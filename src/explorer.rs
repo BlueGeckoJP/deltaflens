@@ -456,6 +456,12 @@ impl Explorer {
                             .on_drag(dragged, move |_, _, _, cx| {
                                 let name = label.clone();
                                 cx.new(|_| DraggedEntryPreview { name })
+                            })
+                            .external_drag_payload(|dragged: &DraggedEntry, _, _| {
+                                file_actions::external_drag_payload(
+                                    &dragged.path,
+                                    dragged.is_folder,
+                                )
                             }),
                     )
             }))
@@ -666,6 +672,9 @@ impl Explorer {
                     }
                 },
             )
+            .external_drag_payload(|dragged: &DraggedEntry, _, _| {
+                file_actions::external_drag_payload(&dragged.path, dragged.is_folder)
+            })
             .on_mouse_down(MouseButton::Right, {
                 let path = entry.path.clone();
                 let kind = entry.kind;

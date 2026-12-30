@@ -2053,7 +2053,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2117,7 +2117,7 @@ dependencies = [
 [[package]]
 name = "gpui-macros"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -2128,7 +2128,7 @@ dependencies = [
 [[package]]
 name = "gpui_derive_refineable"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2138,7 +2138,7 @@ dependencies = [
 [[package]]
 name = "gpui_http_client"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2155,7 +2155,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -2170,7 +2170,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_apple"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "anyhow",
  "async-task",
@@ -2209,7 +2209,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_ios"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -2230,7 +2230,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2272,7 +2272,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_macos"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -2311,7 +2311,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_web"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2341,7 +2341,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_windows"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -2369,7 +2369,7 @@ dependencies = [
 [[package]]
 name = "gpui_refineable"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "gpui_derive_refineable",
 ]
@@ -2377,7 +2377,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "anyhow",
  "etagere",
@@ -2393,7 +2393,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "anyhow",
  "ash",
@@ -2421,7 +2421,7 @@ dependencies = [
 [[package]]
 name = "gpui_scheduler"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "async-task",
  "backtrace",
@@ -2436,7 +2436,7 @@ dependencies = [
 [[package]]
 name = "gpui_shared_string"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "schemars",
  "serde",
@@ -2446,7 +2446,7 @@ dependencies = [
 [[package]]
 name = "gpui_sum_tree"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "heapless",
  "rayon",
@@ -2455,7 +2455,7 @@ dependencies = [
 [[package]]
 name = "gpui_util"
 version = "0.3.0"
-source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=ce6f57f0f5edace48f7986404d207b9dbb89b011#ce6f57f0f5edace48f7986404d207b9dbb89b011"
+source = "git+https://github.com/BlueGeckoJP/gpui.git?rev=092e9d68d2dc2ff1e9b3c3cb7566b193969181cb#092e9d68d2dc2ff1e9b3c3cb7566b193969181cb"
 dependencies = [
  "anyhow",
  "log",

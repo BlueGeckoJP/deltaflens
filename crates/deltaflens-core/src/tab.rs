@@ -26,6 +26,17 @@ impl TabContent {
         }
     }
 
+    /// The on-disk path shown by this tab paired with whether it is a
+    /// directory, or `None` for tabs without a path.
+    #[must_use]
+    pub fn path_and_is_dir(&self) -> Option<(&Path, bool)> {
+        match self {
+            Self::Viewer { path } => Some((path, false)),
+            Self::Explorer { dir } => Some((dir, true)),
+            Self::Settings => None,
+        }
+    }
+
     /// Whether `path` can be opened from a file drop: a folder or a supported
     /// media file. Symbolic links are followed.
     #[must_use]
@@ -91,6 +102,25 @@ mod tests {
         assert_eq!(viewer.folder(), Some(Path::new("/photos/kyoto")));
         assert_eq!(explorer.folder(), Some(Path::new("/photos")));
         assert_eq!(TabContent::Settings.folder(), None);
+    }
+
+    #[test]
+    fn path_and_is_dir_returns_on_disk_path() {
+        let viewer = TabContent::Viewer {
+            path: PathBuf::from("/photos/kyoto/torii.jxl"),
+        };
+        let explorer = TabContent::Explorer {
+            dir: PathBuf::from("/photos/kyoto"),
+        };
+        assert_eq!(
+            viewer.path_and_is_dir(),
+            Some((Path::new("/photos/kyoto/torii.jxl"), false))
+        );
+        assert_eq!(
+            explorer.path_and_is_dir(),
+            Some((Path::new("/photos/kyoto"), true))
+        );
+        assert_eq!(TabContent::Settings.path_and_is_dir(), None);
     }
 
     #[test]

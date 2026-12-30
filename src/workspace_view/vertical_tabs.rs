@@ -420,7 +420,7 @@ impl WorkspaceView {
                     .bg(theme.element)
                     .child(self.tab_icon(tab, TILE_SIZE, 5., thumbnail_size, scale_factor, cx)),
             );
-        Self::tab_behavior(tile, group.pane_id, index, tab_id, label, cx).into_any_element()
+        Self::tab_behavior(tile, group.pane_id, index, tab, label, cx).into_any_element()
     }
 
     /// A pane in full: a header with the miniature of the layout, the name of
@@ -601,7 +601,7 @@ impl WorkspaceView {
                         this.close_tab(pane_id, tab_id, cx);
                     })),
             );
-        Self::tab_behavior(row, pane_id, index, tab_id, label, cx).into_any_element()
+        Self::tab_behavior(row, pane_id, index, tab, label, cx).into_any_element()
     }
 
     /// What stands for a tab in a square of `size`: the thumbnail of an image

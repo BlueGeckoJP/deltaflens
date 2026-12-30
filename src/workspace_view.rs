@@ -19,6 +19,7 @@ use gpui::{
 
 use crate::{
     explorer::{DraggedEntry, Explorer, ExplorerEvent},
+    file_actions,
     folder_icon::FolderIcons,
     images::Images,
     menu::{ContextMenu, Menu},
@@ -125,6 +126,9 @@ struct DraggedDivider {
 struct DraggedTab {
     tab_id: TabId,
     label: SharedString,
+    /// On-disk path and whether it is a directory, for dragging out to another
+    /// application.
+    external_path: Option<(PathBuf, bool)>,
 }
 
 /// What follows the mouse while dragging: the name of a tab, or nothing for a
@@ -1974,7 +1978,7 @@ impl WorkspaceView {
         let tab_id = tab.id();
         let label = SharedString::from(tab_name(tab));
         let theme = theme(cx);
-        let tab = div()
+        let element = div()
             .id(("tab", index))
             .when(look.round_top_left, |this| this.rounded_tl(ROUNDING))
             .flex()
@@ -2009,7 +2013,7 @@ impl WorkspaceView {
                         .bg(theme.accent),
                 )
             });
-        Self::tab_behavior(tab, pane_id, index, tab_id, label.clone(), cx)
+        Self::tab_behavior(element, pane_id, index, tab, label.clone(), cx)
             .child(div().min_w_0().truncate().child(label))
             .child(
                 div()
@@ -2036,10 +2040,15 @@ impl WorkspaceView {
         element: Stateful<Div>,
         pane_id: PaneId,
         index: usize,
-        tab_id: TabId,
+        tab: &Tab,
         label: SharedString,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let tab_id = tab.id();
+        let external_path = tab
+            .content()
+            .path_and_is_dir()
+            .map(|(path, is_dir)| (path.to_path_buf(), is_dir));
         let drop_target = theme(cx).drop_target;
         element
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2047,10 +2056,21 @@ impl WorkspaceView {
             }))
             // Dragging a tab moves it; dropping it (or an entry or external
             // paths) on a tab puts it where that tab is, in any pane.
-            .on_drag(DraggedTab { tab_id, label }, |dragged, _, _, cx| {
-                cx.new(|_| DragPreview {
-                    label: Some(dragged.label.clone()),
-                })
+            .on_drag(
+                DraggedTab {
+                    tab_id,
+                    label,
+                    external_path,
+                },
+                |dragged, _, _, cx| {
+                    cx.new(|_| DragPreview {
+                        label: Some(dragged.label.clone()),
+                    })
+                },
+            )
+            .external_drag_payload(|dragged: &DraggedTab, _, _| {
+                let (path, is_dir) = dragged.external_path.as_ref()?;
+                file_actions::external_drag_payload(path, *is_dir)
             })
             .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_target))
             .drag_over::<DraggedEntry>(move |style, _, _, _| style.bg(drop_target))

@@ -5,7 +5,9 @@ use std::{path::Path, process::Stdio};
 
 use deltaflens_core::{external_command, platform, png_for_clipboard, run_with_input};
 use eyre::{Result, WrapErr as _, eyre};
-use gpui::{App, ClipboardItem, SharedString, Task, div, prelude::*};
+use gpui::{
+    App, ClipboardItem, ExternalDragPayload, FileDragPaths, SharedString, Task, div, prelude::*,
+};
 
 use crate::theme::theme;
 
@@ -50,6 +52,16 @@ pub fn copy_path(path: &Path, cx: &mut App) {
     ));
 }
 
+/// Builds a platform file-drag payload for `path` if it exists on disk.
+#[must_use]
+pub fn external_drag_payload(path: &Path, is_dir: bool) -> Option<ExternalDragPayload> {
+    if !path.exists() {
+        return None;
+    }
+    let paths = FileDragPaths::new([(path.to_path_buf(), is_dir)]);
+    (!paths.entries().is_empty()).then_some(ExternalDragPayload::Files(paths))
+}
+
 /// The message to show for the result of an action: its error, if any.
 pub fn notice(result: Result<()>) -> Option<SharedString> {
     result.err().map(|error| {
@@ -70,4 +82,43 @@ pub fn render_notice(notice: SharedString, cx: &App) -> impl IntoElement + use<>
         .text_sm()
         .text_color(theme.error_text)
         .child(notice)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn external_drag_payload_checks_existence() {
+        let dir = std::env::temp_dir().join(format!("deltaflens-drag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("photo.png");
+        fs::write(&file, b"").unwrap();
+        let missing = dir.join("missing.png");
+
+        let file_payload = external_drag_payload(&file, false);
+        assert_eq!(
+            file_payload,
+            Some(ExternalDragPayload::Files(FileDragPaths::new([(
+                file.clone(),
+                false
+            )])))
+        );
+
+        let dir_payload = external_drag_payload(&dir, true);
+        assert_eq!(
+            dir_payload,
+            Some(ExternalDragPayload::Files(FileDragPaths::new([(
+                dir.clone(),
+                true
+            )])))
+        );
+
+        assert_eq!(external_drag_payload(&missing, false), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

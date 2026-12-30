@@ -54,7 +54,7 @@ lto = "thin"
 pedantic = { level = "warn", priority = -1 }
 
 [patch.crates-io]
-gpui = { git = "https://github.com/BlueGeckoJP/gpui.git", rev = "ce6f57f0f5edace48f7986404d207b9dbb89b011" }
-gpui_platform = { git = "https://github.com/BlueGeckoJP/gpui.git", rev = "ce6f57f0f5edace48f7986404d207b9dbb89b011" }
-gpui_platform_linux = { git = "https://github.com/BlueGeckoJP/gpui.git", rev = "ce6f57f0f5edace48f7986404d207b9dbb89b011" }
-gpui_renderer_wgpu = { git = "https://github.com/BlueGeckoJP/gpui.git", rev = "ce6f57f0f5edace48f7986404d207b9dbb89b011" }
+gpui = { git = "https://github.com/BlueGeckoJP/gpui.git", rev = "092e9d68d2dc2ff1e9b3c3cb7566b193969181cb" }
+gpui_platform = { git = "https://github.com/BlueGeckoJP/gpui.git", rev = "092e9d68d2dc2ff1e9b3c3cb7566b193969181cb" }
+gpui_platform_linux = { git = "https://github.com/BlueGeckoJP/gpui.git", rev = "092e9d68d2dc2ff1e9b3c3cb7566b193969181cb" }
+gpui_renderer_wgpu = { git = "https://github.com/BlueGeckoJP/gpui.git", rev = "092e9d68d2dc2ff1e9b3c3cb7566b193969181cb" }
